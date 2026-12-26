@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Phone Connect
+Comment=Kết nối ngang hàng Android 12+ và Desktop qua LAN
+Exec=phone-connect-app
+Icon=phone-connect
+Terminal=false
+Categories=Utility;Network;
+X-KDE-autostart-after=panel

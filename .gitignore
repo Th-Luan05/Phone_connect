@@ -1,0 +1,20 @@
+# Build outputs
+/desktop/target/
+/desktop/app/dist/
+/desktop/app/node_modules/
+/desktop/app/src-tauri/target/
+
+# Android
+/android/.gradle/
+/android/build/
+/android/*/build/
+/android/local.properties
+/android/release-keystore.jks
+/android/keystore.properties
+
+# Editor & OS temporary files
+*.swp
+*.swo
+.*.kate-swp
+.DS_Store
+Thumbs.db

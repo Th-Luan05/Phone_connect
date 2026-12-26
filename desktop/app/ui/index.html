@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Phone Connect</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-dot" id="status-dot"></div>
+        <div>
+          <h1>Phone Connect</h1>
+          <p id="server-status">Đang khởi động dịch vụ…</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="btn-send-clipboard" class="btn btn-primary" title="Gửi nội dung Clipboard vừa copy sang điện thoại">Gửi Clipboard sang ĐT</button>
+        <button id="btn-refresh" class="btn btn-secondary" title="Làm mới">Làm mới</button>
+      </div>
+    </header>
+
+    <main class="container">
+      <!-- Pending PIN SAS Approval Banner -->
+      <section id="pin-banner" class="card card-alert hidden">
+        <div class="card-header">
+          <h2>Yêu cầu ghép đôi bằng mã PIN</h2>
+        </div>
+        <p id="pin-device-info" class="muted"></p>
+        <div class="sas-pin" id="pin-code">------</div>
+        <p class="muted small">
+          Hãy kiểm tra mã 6 số này trùng khớp với màn hình điện thoại Android trước khi chấp nhận.
+        </p>
+        <div class="btn-row">
+          <button id="btn-pin-approve" class="btn btn-primary">Chấp nhận</button>
+          <button id="btn-pin-reject" class="btn btn-danger">Từ chối</button>
+        </div>
+      </section>
+
+      <!-- Tabs -->
+      <nav class="tabs">
+        <button class="tab active" data-tab="overview">Tổng quan & Ghép đôi</button>
+        <button class="tab" data-tab="notifications">Thông báo <span id="notif-tab-badge" class="badge">0</span></button>
+        <button class="tab" data-tab="devices">Thiết bị tin cậy</button>
+        <button class="tab" data-tab="settings">Cài đặt</button>
+      </nav>
+
+      <!-- Overview & QR Pairing Tab -->
+      <section id="tab-overview" class="tab-panel active">
+        <div class="grid-2">
+          <div class="card">
+            <h2>Trạng thái máy chủ</h2>
+            <dl class="info-list">
+              <div>
+                <dt>Tên thiết bị</dt>
+                <dd id="device-name">—</dd>
+              </div>
+              <div>
+                <dt>Control Port (TLS 1.3)</dt>
+                <dd id="control-port">—</dd>
+              </div>
+              <div>
+                <dt>Data Port (File Transfer)</dt>
+                <dd id="data-port">—</dd>
+              </div>
+              <div>
+                <dt>Địa chỉ IP LAN</dt>
+                <dd id="lan-ips">—</dd>
+              </div>
+              <div>
+                <dt>Fingerprint (SHA-256)</dt>
+                <dd id="cert-fp" class="mono small">—</dd>
+              </div>
+            </dl>
+          </div>
+
+          <div class="card">
+            <h2>Ghép đôi nhanh bằng QR Code</h2>
+            <p class="muted small">
+              Tạo mã QR dùng 1 lần (hiệu lực 120 giây) để ghép đôi với ứng dụng Android 12+.
+            </p>
+            <div class="qr-box" id="qr-container">
+              <span class="muted small">Nhấn "Tạo mã QR ghép đôi"</span>
+            </div>
+            <div class="qr-meta">
+              <span id="qr-countdown" class="muted small"></span>
+            </div>
+            <div class="btn-row">
+              <button id="btn-generate-qr" class="btn btn-primary">Tạo mã QR ghép đôi</button>
+              <button id="btn-cancel-qr" class="btn btn-secondary hidden">Hủy mã</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top: 16px;">
+          <div class="card-header">
+            <h2>Thông số điện thoại & Tìm điện thoại</h2>
+            <span id="phone-battery-badge" class="badge">Chưa có dữ liệu</span>
+          </div>
+          <div class="grid-2">
+            <dl class="info-list">
+              <div>
+                <dt>Pin & Trạng thái sạc</dt>
+                <dd id="phone-battery">—</dd>
+              </div>
+              <div>
+                <dt>Mạng Wi-Fi</dt>
+                <dd id="phone-wifi">—</dd>
+              </div>
+              <div>
+                <dt>RAM điện thoại</dt>
+                <dd id="phone-ram">—</dd>
+              </div>
+            </dl>
+            <div class="form-stack">
+              <label class="toggle">
+                <input type="checkbox" id="input-find-flash" checked />
+                <div>
+                  <strong>Nháy đèn Flash khi đổ chuông</strong>
+                  <p class="muted small">Giúp dễ thấy điện thoại trong phòng tối.</p>
+                </div>
+              </label>
+              <div class="btn-row">
+                <button id="btn-ring-phone" class="btn btn-primary">Tìm điện thoại (Đổ chuông)</button>
+                <button id="btn-stop-ring" class="btn btn-danger hidden">Dừng chuông</button>
+              </div>
+              <span id="find-phone-msg" class="muted small"></span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Notifications Tab -->
+      <section id="tab-notifications" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h2>Thông báo từ điện thoại (Hỗ trợ trả lời nhanh Messenger / Zalo)</h2>
+            <button id="btn-test-notif-phone" class="btn btn-secondary">Gửi thông báo thử sang ĐT</button>
+          </div>
+          <p id="notif-status-msg" class="muted small" style="margin-bottom: 12px;">
+            Thông báo mới cũng hiện trên KDE Plasma / Windows kèm nút Trả lời trực tiếp.
+          </p>
+          <div id="notification-list" class="device-list">
+            <p class="muted small">Chưa có thông báo nào từ điện thoại.</p>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top: 16px;">
+          <div class="card-header">
+            <h2>Ứng dụng đã chặn thông báo</h2>
+          </div>
+          <div id="blocked-apps-list" class="device-list">
+            <p class="muted small">Chưa chặn ứng dụng nào.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Trusted Devices Tab -->
+      <section id="tab-devices" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h2>Thiết bị đã ghép đôi</h2>
+            <span id="trusted-count" class="badge">0</span>
+          </div>
+          <div id="trusted-list" class="device-list">
+            <p class="muted small">Chưa có thiết bị nào được ghép đôi.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Settings Tab -->
+      <section id="tab-settings" class="tab-panel">
+        <div class="card">
+          <h2>Cấu hình Desktop</h2>
+          <form id="settings-form" class="form-stack">
+            <label class="field">
+              <span>Tên máy tính hiển thị trên Android</span>
+              <input type="text" id="input-device-name" required />
+            </label>
+            <label class="field">
+              <span>Thư mục lưu tệp nhận được</span>
+              <input type="text" id="input-download-dir" required />
+            </label>
+            <label class="toggle">
+              <input type="checkbox" id="input-autostart" />
+              <div>
+                <strong>Tự khởi động cùng hệ thống</strong>
+                <p class="muted small">
+                  Tự chạy ngầm trong System Tray khi đăng nhập vào Fedora KDE hoặc Windows 11.
+                </p>
+              </div>
+            </label>
+            <label class="toggle">
+              <input type="checkbox" id="input-allow-oneshot" />
+              <div>
+                <strong>Cho phép chạy lệnh tùy ý (One-shot)</strong>
+                <p class="muted small">
+                  Mặc định tắt để bảo mật. Khi bật, điện thoại đã ghép đôi có thể gửi lệnh đơn lẻ qua bash/PowerShell.
+                </p>
+              </div>
+            </label>
+            <div class="btn-row">
+              <button type="submit" class="btn btn-primary">Lưu cài đặt</button>
+              <span id="settings-msg" class="muted small"></span>
+            </div>
+          </form>
+        </div>
+
+        <div class="card" style="margin-top: 16px;">
+          <div class="card-header">
+            <h2>Lệnh định sẵn (Preset Commands)</h2>
+          </div>
+          <p class="muted small" style="margin-bottom: 12px;">
+            Điện thoại chỉ có thể kích hoạt các lệnh nằm trong danh sách an toàn dưới đây.
+          </p>
+          <div id="preset-list" class="device-list" style="margin-bottom: 16px;"></div>
+          <form id="preset-form" class="form-stack">
+            <div class="grid-2">
+              <label class="field">
+                <span>Mã lệnh (ID)</span>
+                <input type="text" id="preset-id" placeholder="vd: open_browser" required />
+              </label>
+              <label class="field">
+                <span>Tên hiển thị</span>
+                <input type="text" id="preset-name" placeholder="vd: Mở Firefox" required />
+              </label>
+            </div>
+            <div class="grid-2">
+              <label class="field">
+                <span>Chương trình</span>
+                <input type="text" id="preset-program" placeholder="vd: firefox" required />
+              </label>
+              <label class="field">
+                <span>Tham số (cách nhau bởi dấu cách)</span>
+                <input type="text" id="preset-args" placeholder="vd: --new-window https://google.com" />
+              </label>
+            </div>
+            <div class="btn-row">
+              <button type="submit" class="btn btn-secondary">Thêm lệnh định sẵn</button>
+            </div>
+          </form>
+        </div>
+      </section>
+    </main>
+
+    <script src="./main.js"></script>
+  </body>
+</html>
