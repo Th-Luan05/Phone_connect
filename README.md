@@ -32,7 +32,7 @@
 ## Lấy mã nguồn
 
 ```bash
-git clone <repository-url>
+git clone https://github.com/Th-Luan05/Phone_connect
 cd Phone_connect
 ```
 
