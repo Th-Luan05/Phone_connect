@@ -123,8 +123,28 @@ class ControlClientManager(
     private var activeOut: DataOutputStream? = null
 
     private var connectionJob: Job? = null
+    private var lanDiscovery: LanDiscovery? = null
+    private val reconnectNudge = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
     private val pendingFileAcks = ConcurrentHashMap<String, CompletableDeferred<FileOfferAck>>()
     private val albumArtCache = ConcurrentHashMap<String, com.google.protobuf.ByteString>()
+
+    fun attachDiscovery(discovery: LanDiscovery) {
+        this.lanDiscovery = discovery
+    }
+
+    /**
+     * Wakes up the background reconnect loop immediately (e.g., when Wi-Fi connects
+     * or the user brings the app to foreground) and restarts from the fast phase.
+     */
+    fun nudgeReconnect() {
+        val status = _connectionState.value.status
+        if (status == ConnectionStatus.CONNECTED) return
+        if (connectionJob?.isActive == true) {
+            reconnectNudge.trySend(Unit)
+        } else {
+            connectActivePc()
+        }
+    }
 
     fun connectActivePc() {
         val pcs = prefs.getPairedPcs()
@@ -282,31 +302,108 @@ class ControlClientManager(
         closeSocketQuietly()
 
         connectionJob = scope.launch(Dispatchers.IO) {
-            var backoffMs = 1500L
-            while (isActive) {
-                _connectionState.value = ConnectionUiState(
-                    status = ConnectionStatus.CONNECTING,
-                    activePc = pc,
-                    statusMessage = "Đang kết nối tới ${pc.deviceName} (${pc.host})…",
-                )
-                try {
-                    val sslCtx = TlsIdentity.buildClientSslContext(pc.certFingerprintSha256)
-                    val sock = (sslCtx.socketFactory.createSocket() as SSLSocket).apply {
-                        tcpNoDelay = true
-                        keepAlive = true
-                        enabledProtocols = arrayOf("TLSv1.3")
-                        connect(InetSocketAddress(pc.host, pc.controlPort), 5000)
-                        startHandshake()
-                    }
-                    activeSocket = sock
-                    activeOut = DataOutputStream(sock.outputStream)
-                    val input = DataInputStream(sock.inputStream)
+            var preferredPc = pc
+            var phaseStartMs = System.currentTimeMillis()
+            var lowPowerBackoffMs = 15_000L
 
-                    backoffMs = 1500L
+            while (isActive) {
+                val allPaired = prefs.getPairedPcs().ifEmpty { listOf(preferredPc) }
+                _pairedPcs.value = allPaired
+                val elapsedMs = System.currentTimeMillis() - phaseStartMs
+
+                // Choose candidate PCs for this attempt based on the 3-phase schedule:
+                // - Phase 1 (0..3s): retry ONLY preferredPc (avoid switching on transient Wi-Fi blips)
+                // - Phase 2 (3..30s): UDP probe to refresh DHCP IPs, then try ALL paired PCs
+                // - Phase 3 (>30s): battery-saver backoff (15s -> 30s -> 60s), one probe + cycle paired PCs
+                val candidates: List<PairedPc> = if (elapsedMs < QUICK_RETRY_SAME_PC_MS) {
+                    listOf(preferredPc)
+                } else {
+                    val discovered = lanDiscovery?.probeOnce(timeoutMs = 1200L).orEmpty()
+                    buildOrderedCandidates(preferredPc, allPaired, discovered)
+                }
+
+                var connectedSocket: SSLSocket? = null
+                var connectedPc: PairedPc? = null
+
+                for (candidate in candidates) {
+                    if (!isActive) break
+                    _connectionState.value = ConnectionUiState(
+                        status = ConnectionStatus.CONNECTING,
+                        activePc = candidate,
+                        statusMessage = "Đang kết nối tới ${candidate.deviceName} (${candidate.host})…",
+                    )
+
+                    val connectTimeoutMs = if (elapsedMs < QUICK_RETRY_SAME_PC_MS) 2500 else 2000
+                    try {
+                        val sslCtx = TlsIdentity.buildClientSslContext(candidate.certFingerprintSha256)
+                        val sock = (sslCtx.socketFactory.createSocket() as SSLSocket).apply {
+                            tcpNoDelay = true
+                            keepAlive = true
+                            enabledProtocols = arrayOf("TLSv1.3")
+                            connect(InetSocketAddress(candidate.host, candidate.controlPort), connectTimeoutMs)
+                            startHandshake()
+                        }
+                        connectedSocket = sock
+                        connectedPc = candidate
+                        break
+                    } catch (e: Throwable) {
+                        Log.d(TAG, "Connect failed for ${candidate.deviceName} (${candidate.host}): ${e.message}")
+                        // If still inside Phase 1 (0..3s) and preferredPc failed, move promptly
+                        if (elapsedMs < QUICK_RETRY_SAME_PC_MS) {
+                            break
+                        }
+                    }
+                }
+
+                if (connectedSocket == null || connectedPc == null) {
+                    val totalElapsed = System.currentTimeMillis() - phaseStartMs
+                    val sleepMs = when {
+                        totalElapsed < QUICK_RETRY_SAME_PC_MS -> 1000L
+                        totalElapsed < FAILOVER_WINDOW_MS -> 2000L
+                        else -> {
+                            val current = lowPowerBackoffMs
+                            lowPowerBackoffMs = (lowPowerBackoffMs * 2).coerceAtMost(MAX_LOW_POWER_BACKOFF_MS)
+                            current
+                        }
+                    }
+                    _connectionState.value = ConnectionUiState(
+                        status = ConnectionStatus.ERROR,
+                        activePc = preferredPc,
+                        statusMessage = if (totalElapsed < FAILOVER_WINDOW_MS) {
+                            "Đang tự tìm máy tính đã ghép đôi…"
+                        } else {
+                            "Không tìm thấy PC nào đang bật. Tự thử lại sau ${sleepMs / 1000}s…"
+                        },
+                    )
+                    val nudged = kotlinx.coroutines.withTimeoutOrNull(sleepMs) {
+                        reconnectNudge.receive()
+                        true
+                    } ?: false
+                    if (nudged) {
+                        // Reset to fast phase when Wi-Fi becomes available or app opens
+                        phaseStartMs = System.currentTimeMillis()
+                        lowPowerBackoffMs = 15_000L
+                    }
+                    continue
+                }
+
+                // Connected! Persist updated IP/port (e.g., DHCP change) and lock onto this PC.
+                val pcNow = connectedPc
+                preferredPc = pcNow
+                _pairedPcs.value = prefs.upsertPairedPc(pcNow)
+                prefs.activePcId = pcNow.deviceId
+
+                try {
+                    activeSocket = connectedSocket
+                    activeOut = DataOutputStream(connectedSocket.outputStream)
+                    val input = DataInputStream(connectedSocket.inputStream)
+
+                    phaseStartMs = System.currentTimeMillis()
+                    lowPowerBackoffMs = 15_000L
                     _connectionState.value = ConnectionUiState(
                         status = ConnectionStatus.CONNECTED,
-                        activePc = pc,
-                        statusMessage = "Đã kết nối với ${pc.deviceName}",
+                        activePc = pcNow,
+                        statusMessage = "Đã kết nối với ${pcNow.deviceName}",
                     )
 
                     // Send Hello + sync current active UI subscriptions (no unnecessary polling on connect)
@@ -360,7 +457,7 @@ class ControlClientManager(
                         while (isActive) {
                             val bytes = ProtoFraming.readFrameBytes(input)
                             val env = Envelope.parseFrom(bytes)
-                            handleInboundEnvelope(pc, env)
+                            handleInboundEnvelope(pcNow, env)
                         }
                     } finally {
                         pingJob.cancel()
@@ -369,16 +466,62 @@ class ControlClientManager(
                 } catch (e: Throwable) {
                     Log.w(TAG, "Control connection dropped: ${e.message}")
                     closeSocketQuietly()
+                    // Start fresh 3-phase reconnect timer from this drop
+                    phaseStartMs = System.currentTimeMillis()
+                    lowPowerBackoffMs = 15_000L
                     _connectionState.value = ConnectionUiState(
                         status = ConnectionStatus.ERROR,
-                        activePc = pc,
-                        statusMessage = "Mất kết nối (${e.message ?: "lỗi mạng"}). Tự kết nối lại…",
+                        activePc = pcNow,
+                        statusMessage = "Mất kết nối với ${pcNow.deviceName}. Đang tự kết nối lại…",
                     )
-                    delay(backoffMs)
-                    backoffMs = (backoffMs * 2).coerceAtMost(15_000L)
+                    delay(1000L)
                 }
             }
         }
+    }
+
+    /**
+     * Orders failover candidates so freshly discovered paired PCs (with up-to-date DHCP IPs)
+     * are tried first, followed by saved paired PCs sorted with `preferredPc` first.
+     */
+    private fun buildOrderedCandidates(
+        preferredPc: PairedPc,
+        allPaired: List<PairedPc>,
+        discovered: List<com.phoneconnect.data.DiscoveredPc>,
+    ): List<PairedPc> {
+        val result = mutableListOf<PairedPc>()
+        val seenKeys = mutableSetOf<String>()
+
+        fun addCandidate(pc: PairedPc) {
+            val key = "${pc.deviceId}@${pc.host}:${pc.controlPort}"
+            if (seenKeys.add(key)) {
+                result.add(pc)
+            }
+        }
+
+        // 1. Freshly discovered peers matching any paired PC (updated IP/port!)
+        for (d in discovered) {
+            val matched = allPaired.firstOrNull {
+                it.deviceId == d.deviceId ||
+                    (d.certFingerprintSha256.isNotEmpty() &&
+                        it.certFingerprintSha256.equals(d.certFingerprintSha256, ignoreCase = true))
+            } ?: continue
+            addCandidate(
+                matched.copy(
+                    host = d.host,
+                    controlPort = d.controlPort,
+                    dataPort = if (d.dataPort > 0) d.dataPort else matched.dataPort,
+                )
+            )
+        }
+
+        // 2. Fallback to saved paired PCs (preferredPc first, then others)
+        addCandidate(preferredPc)
+        allPaired
+            .sortedByDescending { it.pairedAtMs }
+            .forEach { addCandidate(it) }
+
+        return result
     }
 
     private fun handleInboundEnvelope(pc: PairedPc, env: Envelope) {
@@ -719,5 +862,8 @@ class ControlClientManager(
 
     companion object {
         private const val TAG = "ControlClientManager"
+        private const val QUICK_RETRY_SAME_PC_MS = 3_000L
+        private const val FAILOVER_WINDOW_MS = 30_000L
+        private const val MAX_LOW_POWER_BACKOFF_MS = 60_000L
     }
 }

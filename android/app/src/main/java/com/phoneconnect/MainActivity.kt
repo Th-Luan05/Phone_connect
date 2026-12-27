@@ -226,7 +226,10 @@ fun PhoneConnectRoot(
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START -> isForeground = true
+                Lifecycle.Event.ON_START -> {
+                    isForeground = true
+                    app.controlClient.nudgeReconnect()
+                }
                 Lifecycle.Event.ON_STOP -> isForeground = false
                 else -> {}
             }

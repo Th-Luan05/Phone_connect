@@ -27,5 +27,6 @@ class PhoneConnectApp : Application() {
         controlClient = ControlClientManager(this, prefs, appScope)
         fileTransfer = FileTransferClient(this, controlClient, appScope)
         lanDiscovery = LanDiscovery(this, prefs.deviceId, appScope)
+        controlClient.attachDiscovery(lanDiscovery)
     }
 }

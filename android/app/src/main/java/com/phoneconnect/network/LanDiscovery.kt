@@ -54,8 +54,13 @@ class LanDiscovery(
         @SerialName("cert_fingerprint_sha256") val certFingerprintSha256: String = "",
     )
 
+    @Volatile
+    var isRunning: Boolean = false
+        private set
+
     fun start() {
-        stop()
+        if (isRunning) return
+        isRunning = true
         startNsd()
         startUdpScan()
     }
@@ -66,7 +71,56 @@ class LanDiscovery(
         }
     }
 
+    /**
+     * Performs a lightweight one-shot UDP broadcast probe (listening briefly for replies)
+     * without keeping an NSD listener or background loop alive. Ideal for battery-friendly
+     * auto-failover & DHCP IP refresh when running in the background.
+     */
+    suspend fun probeOnce(timeoutMs: Long = 1200L): List<DiscoveredPc> =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            runCatching {
+                DatagramSocket().use { socket ->
+                    socket.broadcast = true
+                    socket.soTimeout = timeoutMs.toInt().coerceAtLeast(300)
+
+                    val probeBytes = json.encodeToString(UdpProbe(deviceId = localDeviceId)).toByteArray()
+                    val broadcastAddr = InetAddress.getByName("255.255.255.255")
+                    socket.send(DatagramPacket(probeBytes, probeBytes.size, broadcastAddr, UDP_DISCOVERY_PORT))
+
+                    val deadline = System.currentTimeMillis() + timeoutMs
+                    val buf = ByteArray(4096)
+                    while (System.currentTimeMillis() < deadline) {
+                        val remain = (deadline - System.currentTimeMillis()).toInt().coerceAtLeast(100)
+                        socket.soTimeout = remain
+                        val pkt = DatagramPacket(buf, buf.size)
+                        try {
+                            socket.receive(pkt)
+                            val payload = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+                            val ann = runCatching { json.decodeFromString<UdpAnnounce>(payload) }.getOrNull()
+                            if (ann != null && ann.type == "announce" && ann.deviceId.isNotEmpty() && ann.deviceId != localDeviceId) {
+                                recordPeer(
+                                    DiscoveredPc(
+                                        deviceId = ann.deviceId,
+                                        deviceName = ann.deviceName.ifBlank { "Desktop" },
+                                        platform = ann.platform,
+                                        host = pkt.address.hostAddress ?: continue,
+                                        controlPort = ann.controlPort,
+                                        dataPort = ann.dataPort,
+                                        certFingerprintSha256 = ann.certFingerprintSha256,
+                                    )
+                                )
+                            }
+                        } catch (_: java.net.SocketTimeoutException) {
+                            break
+                        }
+                    }
+                }
+            }
+            _discovered.value
+        }
+
     fun stop() {
+        isRunning = false
         udpJob?.cancel()
         udpJob = null
         val mgr = nsdManager

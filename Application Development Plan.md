@@ -48,8 +48,12 @@ Phone_connect/
 
 ### 3.1. Mô hình kết nối (Topology) & Discovery
 * **Lưu nhiều thiết bị đã ghép đôi:** 1 điện thoại có thể ghép đôi sẵn với nhiều máy tính (Fedora KDE, Windows 11) và chuyển đổi PC đang hoạt động.
+* **Tự động chuyển đổi giữa nhiều PC đã ghép đôi (3 giai đoạn, tiết kiệm pin):**
+  1. **0–3s đầu (Thử lại PC hiện tại):** Khi mất kết nối, thử nối lại đúng PC đang dùng (tránh nhảy nhầm khi rớt Wi-Fi thoáng qua).
+  2. **3–30s (Tự chuyển PC & Cập nhật IP DHCP):** Quét LAN nhẹ (mDNS/UDP Broadcast), ưu tiên PC đã ghép đôi đang online với **IP/port mới nhất** rồi thử lần lượt các PC còn lại trong danh sách đã ghép đôi. Khi kết nối được 1 PC (vd: Windows), **giữ nguyên kết nối đó** và tự lưu IP mới nếu đổi DHCP — chỉ chuyển máy khi PC đó tắt/mất kết nối hoặc người dùng tự chọn lại.
+  3. **Sau 30s (Tiết kiệm pin):** Nếu vẫn không có máy nào online, tắt quét nền và giảm tần suất thử dần (`15s → 30s → 60s`). Lập tức thử lại ngay khi đổi Wi-Fi hoặc mở lại app.
 * **Tìm kiếm thiết bị (Discovery):** Quảng bá và quét trong LAN qua **mDNS / DNS-SD** (`_phoneconnect._tcp.local.`) kèm fallback **UDP Broadcast** (port `45678`).
-* **Tối ưu quét LAN trên Android:** `LanDiscovery` chỉ chạy khi người dùng mở tab **Cài đặt** (hoặc đang mở app mà chưa kết nối PC nào), tự tắt hoàn toàn khi đã kết nối hoặc chạy ngầm.
+* **Tối ưu quét LAN trên Android:** `LanDiscovery` chủ động chỉ chạy khi người dùng mở tab **Cài đặt** (hoặc trong pha 3–30s khi đang mất kết nối PC), tự tắt hoàn toàn khi đã kết nối hoặc chạy ngầm ổn định.
 
 ### 3.2. Ghép đôi (Pairing) & Mã hóa TLS 1.3 (mTLS)
 * **Cơ chế ghép đôi:**

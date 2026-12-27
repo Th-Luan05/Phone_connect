@@ -139,9 +139,9 @@ class PhoneConnectService : Service() {
 
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                // Auto-reconnect when Wi-Fi becomes available or switches AP
+                // Auto-reconnect (starting fast 3-phase multi-PC scan) when Wi-Fi connects or switches AP
                 if (app.controlClient.connectionState.value.status != ConnectionStatus.CONNECTED) {
-                    app.controlClient.connectActivePc()
+                    app.controlClient.nudgeReconnect()
                 }
             }
         }
