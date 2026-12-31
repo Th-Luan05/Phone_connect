@@ -34,10 +34,15 @@ async function refreshStatus() {
   try {
     const status = await invoke("get_status");
     const dot = document.getElementById("status-dot");
-    dot.classList.toggle("online", status.server_running);
-    document.getElementById("server-status").textContent = status.server_running
-      ? `Đang lắng nghe TLS 1.3 trên cổng ${status.control_port} (mDNS + UDP Broadcast)`
-      : "Dịch vụ chưa khởi động";
+    dot.classList.toggle("online", Boolean(status.connected_phone) || status.server_running);
+    if (status.connected_phone) {
+      document.getElementById("server-status").textContent =
+        `Đã kết nối với ${status.connected_phone.device_name} (${status.connected_phone.peer_ip}) · TLS 1.3`;
+    } else {
+      document.getElementById("server-status").textContent = status.server_running
+        ? `Đang phát tín hiệu chờ điện thoại kết nối (TLS 1.3 cổng ${status.control_port})`
+        : "Dịch vụ chưa khởi động";
+    }
 
     document.getElementById("device-name").textContent = status.device_name;
     document.getElementById("control-port").textContent = String(status.control_port);
@@ -47,6 +52,7 @@ async function refreshStatus() {
 
     document.getElementById("input-device-name").value = status.device_name;
     document.getElementById("input-download-dir").value = status.download_dir;
+    document.getElementById("input-auto-mount").checked = status.auto_mount_storage !== false;
     document.getElementById("input-autostart").checked = Boolean(status.autostart_enabled);
     document.getElementById("input-allow-oneshot").checked = status.allow_oneshot_commands;
 
@@ -55,6 +61,9 @@ async function refreshStatus() {
     renderPresets(presets || []);
     const tel = await invoke("get_phone_telemetry");
     renderPhoneTelemetry(tel);
+    const storage = await invoke("get_storage_status");
+    renderStorageStatus(storage);
+    await refreshVfsCacheStats();
     await refreshNotifications();
   } catch (err) {
     document.getElementById("server-status").textContent = `Lỗi: ${err}`;
@@ -134,7 +143,8 @@ function renderTrustedDevices(devices) {
     title.textContent = dev.device_name;
     const meta = document.createElement("span");
     meta.className = "muted small mono";
-    meta.textContent = `${dev.cert_fingerprint_sha256.slice(0, 16)}… · Ghép đôi: ${formatDate(dev.paired_at_ms)}`;
+    const ipPart = dev.last_known_ip ? ` · IP: ${dev.last_known_ip}` : "";
+    meta.textContent = `${dev.cert_fingerprint_sha256.slice(0, 16)}…${ipPart} · Ghép đôi: ${formatDate(dev.paired_at_ms)}`;
     info.append(title, meta);
 
     const unpairBtn = document.createElement("button");
@@ -219,6 +229,7 @@ async function saveSettings(e) {
       downloadDir: document.getElementById("input-download-dir").value.trim(),
       allowOneshotCommands: document.getElementById("input-allow-oneshot").checked,
       autostartEnabled: document.getElementById("input-autostart").checked,
+      autoMountStorage: document.getElementById("input-auto-mount").checked,
     });
     msg.textContent = "Đã lưu cài đặt.";
     await refreshStatus();
@@ -440,6 +451,113 @@ async function sendTestNotificationToPhone() {
   }
 }
 
+function renderStorageStatus(st) {
+  const badge = document.getElementById("storage-status-badge");
+  const mountPointEl = document.getElementById("storage-mount-point");
+  const rootsEl = document.getElementById("storage-roots");
+  const msgEl = document.getElementById("storage-status-msg");
+  const unmountBtn = document.getElementById("btn-storage-unmount");
+  if (!badge) return;
+
+  if (!st || !st.mounted) {
+    badge.textContent = st && st.available_on_phone ? "Sẵn sàng gắn" : "Chưa gắn";
+    mountPointEl.textContent = "—";
+    unmountBtn.classList.add("hidden");
+  } else {
+    badge.textContent = st.read_only ? "Đã gắn (Chỉ đọc)" : "Đã gắn (Đọc & Ghi)";
+    mountPointEl.textContent = st.mount_point || "—";
+    unmountBtn.classList.remove("hidden");
+  }
+
+  if (st && st.roots && st.roots.length > 0) {
+    rootsEl.textContent = st.roots
+      .map((r) => `${r.name}: trống ${formatBytesGb(r.available_bytes)} / ${formatBytesGb(r.total_bytes)}`)
+      .join(" · ");
+  } else {
+    rootsEl.textContent = "—";
+  }
+
+  if (st && st.last_error) {
+    msgEl.textContent = st.last_error;
+  } else if (st && st.mounted) {
+    msgEl.textContent = "Đã hiện trong thanh bên Places của Dolphin (hoặc ổ đĩa File Explorer).";
+  } else {
+    msgEl.textContent = "";
+  }
+}
+
+async function sendConnectSignal() {
+  const statusEl = document.getElementById("server-status");
+  try {
+    const msg = await invoke("send_connect_signal");
+    statusEl.textContent = msg;
+  } catch (err) {
+    statusEl.textContent = `Gửi tín hiệu kết nối thất bại: ${err}`;
+  }
+}
+
+async function openPhoneStorage() {
+  const msgEl = document.getElementById("storage-status-msg");
+  try {
+    await invoke("open_phone_storage");
+    const st = await invoke("get_storage_status");
+    renderStorageStatus(st);
+  } catch (err) {
+    if (msgEl) msgEl.textContent = `Không mở được bộ nhớ ĐT: ${err}`;
+  }
+}
+
+async function mountPhoneStorage() {
+  const msgEl = document.getElementById("storage-status-msg");
+  try {
+    const st = await invoke("mount_phone_storage");
+    renderStorageStatus(st);
+  } catch (err) {
+    if (msgEl) msgEl.textContent = `Không gắn được ổ đĩa: ${err}`;
+  }
+}
+
+async function unmountPhoneStorage() {
+  const msgEl = document.getElementById("storage-status-msg");
+  try {
+    const st = await invoke("unmount_phone_storage");
+    renderStorageStatus(st);
+  } catch (err) {
+    if (msgEl) msgEl.textContent = `Lỗi tháo ổ đĩa: ${err}`;
+  }
+}
+
+function formatBytesMb(bytes) {
+  if (!bytes || bytes <= 0) return "0 MB";
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 ** 2)).toFixed(1)} MB`;
+}
+
+async function refreshVfsCacheStats() {
+  const badge = document.getElementById("vfs-cache-badge");
+  const dirEl = document.getElementById("vfs-cache-dir");
+  if (!badge) return;
+  try {
+    const stats = await invoke("get_vfs_cache_stats");
+    badge.textContent = `${stats.file_count} tệp · ${formatBytesMb(stats.total_bytes)}`;
+    if (dirEl) dirEl.textContent = stats.cache_dir || "—";
+  } catch (err) {
+    badge.textContent = "—";
+  }
+}
+
+async function clearVfsCache() {
+  const msgEl = document.getElementById("vfs-cache-msg");
+  try {
+    const stats = await invoke("clear_vfs_cache");
+    const badge = document.getElementById("vfs-cache-badge");
+    if (badge) badge.textContent = `${stats.file_count} tệp · ${formatBytesMb(stats.total_bytes)}`;
+    if (msgEl) msgEl.textContent = "Đã xóa sạch bộ nhớ tạm.";
+  } catch (err) {
+    if (msgEl) msgEl.textContent = `Lỗi xóa bộ nhớ tạm: ${err}`;
+  }
+}
+
 async function sendClipboardToPhone() {
   const statusEl = document.getElementById("server-status");
   try {
@@ -452,6 +570,12 @@ async function sendClipboardToPhone() {
 
 window.addEventListener("DOMContentLoaded", async () => {
   setupTabs();
+  document.getElementById("btn-connect-now").addEventListener("click", sendConnectSignal);
+  document.getElementById("btn-open-storage").addEventListener("click", openPhoneStorage);
+  document.getElementById("btn-storage-open").addEventListener("click", openPhoneStorage);
+  document.getElementById("btn-storage-mount").addEventListener("click", mountPhoneStorage);
+  document.getElementById("btn-storage-unmount").addEventListener("click", unmountPhoneStorage);
+  document.getElementById("btn-clear-vfs-cache").addEventListener("click", clearVfsCache);
   document.getElementById("btn-send-clipboard").addEventListener("click", sendClipboardToPhone);
   document.getElementById("btn-ring-phone").addEventListener("click", ringPhone);
   document.getElementById("btn-stop-ring").addEventListener("click", stopRingPhone);
@@ -466,6 +590,8 @@ window.addEventListener("DOMContentLoaded", async () => {
 
   await listen("pin-approval-requested", (event) => showPinBanner(event.payload));
   await listen("trusted-devices-changed", () => refreshStatus());
+  await listen("connection-status-changed", () => refreshStatus());
+  await listen("storage-status-changed", (event) => renderStorageStatus(event.payload));
   await listen("phone-telemetry-updated", (event) => renderPhoneTelemetry(event.payload));
   await listen("notifications-changed", () => refreshNotifications());
   await listen("notification-reply-result", (event) => {

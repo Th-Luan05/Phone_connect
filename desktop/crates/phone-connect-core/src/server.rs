@@ -30,7 +30,7 @@ pub struct PeerSessionInfo {
     pub is_trusted: bool,
 }
 
-/// Extension point for Phase 3 feature modules (Mouse, Presentation, Media, Clipboard, File, Command).
+/// Extension point for feature modules (Mouse, Presentation, Media, Clipboard, File, Command, VFS).
 #[async_trait]
 pub trait ControlHandler: Send + Sync {
     async fn handle_envelope(
@@ -38,6 +38,10 @@ pub trait ControlHandler: Send + Sync {
         session: &PeerSessionInfo,
         envelope: Envelope,
     ) -> CoreResult<Option<Envelope>>;
+
+    async fn on_session_connected(&self, _session: &PeerSessionInfo) {}
+
+    async fn on_session_disconnected(&self, _session: &PeerSessionInfo) {}
 }
 
 /// Default handler used before feature modules are attached.
@@ -194,116 +198,141 @@ async fn handle_connection(
         "Control TLS session established"
     );
 
-    loop {
-        let env: Envelope = tokio::select! {
-            pushed = outbound_rx.recv() => {
-                match pushed {
-                    Ok(msg) if session.is_trusted => {
-                        write_frame(&mut tls_stream, &msg).await?;
-                        continue;
+    let mut announced_connected = false;
+    if session.is_trusted {
+        pairing
+            .record_last_known_ip(&session.cert_fingerprint_sha256, peer_addr.ip())
+            .await;
+        handler.on_session_connected(&session).await;
+        announced_connected = true;
+    }
+
+    let loop_result: CoreResult<()> = async {
+        loop {
+            let env: Envelope = tokio::select! {
+                pushed = outbound_rx.recv() => {
+                    match pushed {
+                        Ok(msg) if session.is_trusted => {
+                            write_frame(&mut tls_stream, &msg).await?;
+                            continue;
+                        }
+                        Ok(_) => continue,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => return Ok(()),
                     }
-                    Ok(_) => continue,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 }
-            }
-            frame = read_frame(&mut tls_stream) => {
-                match frame {
-                    Ok(env) => env,
-                    Err(CoreError::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                        return Ok(());
+                frame = read_frame(&mut tls_stream) => {
+                    match frame {
+                        Ok(env) => env,
+                        Err(CoreError::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                            return Ok(());
+                        }
+                        Err(e) => return Err(e),
                     }
-                    Err(e) => return Err(e),
                 }
-            }
-        };
+            };
 
-        let incoming_id = env.id;
-        match env.payload {
-            Some(envelope::Payload::Hello(hello)) => {
-                if !hello.device_id.is_empty() {
-                    session.device_id = Some(hello.device_id);
-                }
-                if !hello.device_name.is_empty() {
-                    session.device_name = Some(hello.device_name);
-                }
+            let incoming_id = env.id;
+            match env.payload {
+                Some(envelope::Payload::Hello(hello)) => {
+                    if !hello.device_id.is_empty() {
+                        session.device_id = Some(hello.device_id);
+                    }
+                    if !hello.device_name.is_empty() {
+                        session.device_name = Some(hello.device_name);
+                    }
 
-                let cfg = pairing.config().read().await;
-                let host_hello = Hello {
-                    device_id: cfg.device_id.clone(),
-                    device_name: cfg.device_name.clone(),
-                    platform: current_proto_platform() as i32,
-                    protocol_version: PROTOCOL_VERSION,
-                    data_port: cfg.data_port as u32,
-                };
-                drop(cfg);
+                    let cfg = pairing.config().read().await;
+                    let host_hello = Hello {
+                        device_id: cfg.device_id.clone(),
+                        device_name: cfg.device_name.clone(),
+                        platform: current_proto_platform() as i32,
+                        protocol_version: PROTOCOL_VERSION,
+                        data_port: cfg.data_port as u32,
+                    };
+                    drop(cfg);
 
-                let reply = Envelope {
-                    id: reply_ids.fetch_add(1, Ordering::Relaxed),
-                    timestamp_ms: now_ms(),
-                    payload: Some(envelope::Payload::Hello(host_hello)),
-                };
-                write_frame(&mut tls_stream, &reply).await?;
-            }
-            Some(envelope::Payload::PairRequest(req)) => {
-                let req_dev_id = req.device_id.clone();
-                let req_dev_name = req.device_name.clone();
-                let resp = pairing
-                    .handle_pair_request(req, &session.cert_fingerprint_sha256, &sas_secret)
-                    .await?;
-
-                if resp.accepted {
-                    session.is_trusted = true;
-                    session.device_id = Some(req_dev_id);
-                    session.device_name = Some(req_dev_name);
-                }
-
-                let reply = Envelope {
-                    id: reply_ids.fetch_add(1, Ordering::Relaxed),
-                    timestamp_ms: now_ms(),
-                    payload: Some(envelope::Payload::PairResponse(resp)),
-                };
-                write_frame(&mut tls_stream, &reply).await?;
-            }
-            Some(payload) => {
-                if !session.is_trusted {
-                    let err_reply = Envelope {
+                    let reply = Envelope {
                         id: reply_ids.fetch_add(1, Ordering::Relaxed),
                         timestamp_ms: now_ms(),
-                        payload: Some(envelope::Payload::Error(ErrorMessage {
-                            code: 401,
-                            message: "Unauthorized: device is not paired".into(),
-                            ref_envelope_id: incoming_id,
-                        })),
+                        payload: Some(envelope::Payload::Hello(host_hello)),
                     };
-                    write_frame(&mut tls_stream, &err_reply).await?;
-                    continue;
+                    write_frame(&mut tls_stream, &reply).await?;
                 }
+                Some(envelope::Payload::PairRequest(req)) => {
+                    let req_dev_id = req.device_id.clone();
+                    let req_dev_name = req.device_name.clone();
+                    let resp = pairing
+                        .handle_pair_request(req, &session.cert_fingerprint_sha256, &sas_secret)
+                        .await?;
 
-                match payload {
-                    envelope::Payload::Ping(ping) => {
-                        let reply = Envelope {
+                    if resp.accepted {
+                        session.is_trusted = true;
+                        session.device_id = Some(req_dev_id);
+                        session.device_name = Some(req_dev_name);
+                        pairing
+                            .record_last_known_ip(&session.cert_fingerprint_sha256, peer_addr.ip())
+                            .await;
+                        if !announced_connected {
+                            handler.on_session_connected(&session).await;
+                            announced_connected = true;
+                        }
+                    }
+
+                    let reply = Envelope {
+                        id: reply_ids.fetch_add(1, Ordering::Relaxed),
+                        timestamp_ms: now_ms(),
+                        payload: Some(envelope::Payload::PairResponse(resp)),
+                    };
+                    write_frame(&mut tls_stream, &reply).await?;
+                }
+                Some(payload) => {
+                    if !session.is_trusted {
+                        let err_reply = Envelope {
                             id: reply_ids.fetch_add(1, Ordering::Relaxed),
                             timestamp_ms: now_ms(),
-                            payload: Some(envelope::Payload::Pong(Pong { seq: ping.seq })),
+                            payload: Some(envelope::Payload::Error(ErrorMessage {
+                                code: 401,
+                                message: "Unauthorized: device is not paired".into(),
+                                ref_envelope_id: incoming_id,
+                            })),
                         };
-                        write_frame(&mut tls_stream, &reply).await?;
+                        write_frame(&mut tls_stream, &err_reply).await?;
+                        continue;
                     }
-                    other => {
-                        let full_env = Envelope {
-                            id: incoming_id,
-                            timestamp_ms: env.timestamp_ms,
-                            payload: Some(other),
-                        };
-                        if let Some(reply) = handler.handle_envelope(&session, full_env).await? {
+
+                    match payload {
+                        envelope::Payload::Ping(ping) => {
+                            let reply = Envelope {
+                                id: reply_ids.fetch_add(1, Ordering::Relaxed),
+                                timestamp_ms: now_ms(),
+                                payload: Some(envelope::Payload::Pong(Pong { seq: ping.seq })),
+                            };
                             write_frame(&mut tls_stream, &reply).await?;
+                        }
+                        other => {
+                            let full_env = Envelope {
+                                id: incoming_id,
+                                timestamp_ms: env.timestamp_ms,
+                                payload: Some(other),
+                            };
+                            if let Some(reply) = handler.handle_envelope(&session, full_env).await? {
+                                write_frame(&mut tls_stream, &reply).await?;
+                            }
                         }
                     }
                 }
+                None => {}
             }
-            None => {}
         }
     }
+    .await;
+
+    if announced_connected {
+        handler.on_session_disconnected(&session).await;
+    }
+
+    loop_result
 }
 
 /// TLS 1.3 (`TCP_NODELAY`) Control Channel client (used by tests & desktop/CLI clients).

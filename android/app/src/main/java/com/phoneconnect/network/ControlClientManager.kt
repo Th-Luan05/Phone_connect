@@ -47,6 +47,7 @@ import com.phoneconnect.proto.v1.VolumeSet
 import com.phoneconnect.proto.v1.VolumeUpdate
 import com.phoneconnect.service.FindPhoneController
 import com.phoneconnect.service.PhoneNotificationListener
+import com.phoneconnect.storage.PhoneStorageVfsHandler
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -122,9 +123,11 @@ class ControlClientManager(
     @Volatile
     private var activeOut: DataOutputStream? = null
 
+    val storageVfs = PhoneStorageVfsHandler(context, prefs)
+
     private var connectionJob: Job? = null
+    private var handoverJob: Job? = null
     private var lanDiscovery: LanDiscovery? = null
-    private val reconnectNudge = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
     private val pendingFileAcks = ConcurrentHashMap<String, CompletableDeferred<FileOfferAck>>()
     private val albumArtCache = ConcurrentHashMap<String, com.google.protobuf.ByteString>()
 
@@ -133,31 +136,118 @@ class ControlClientManager(
     }
 
     /**
-     * Wakes up the background reconnect loop immediately (e.g., when Wi-Fi connects
-     * or the user brings the app to foreground) and restarts from the fast phase.
+     * Safety-net single one-shot probe (called when Wi-Fi connects or the app returns
+     * to foreground while disconnected). Never starts a continuous polling loop.
      */
     fun nudgeReconnect() {
-        val status = _connectionState.value.status
-        if (status == ConnectionStatus.CONNECTED) return
-        if (connectionJob?.isActive == true) {
-            reconnectNudge.trySend(Unit)
-        } else {
-            connectActivePc()
-        }
+        probeOnceAndConnect()
     }
 
     fun connectActivePc() {
-        val pcs = prefs.getPairedPcs()
-        _pairedPcs.value = pcs
-        val target = pcs.firstOrNull { it.deviceId == prefs.activePcId } ?: pcs.firstOrNull()
-        if (target != null) {
-            connectToPc(target)
-        } else {
+        probeOnceAndConnect()
+    }
+
+    fun probeOnceAndConnect() {
+        val status = _connectionState.value.status
+        if (status == ConnectionStatus.CONNECTED || status == ConnectionStatus.CONNECTING) return
+
+        val allPaired = prefs.getPairedPcs()
+        _pairedPcs.value = allPaired
+        if (allPaired.isEmpty()) {
             _connectionState.value = ConnectionUiState(
                 status = ConnectionStatus.DISCONNECTED,
                 activePc = null,
                 statusMessage = "Chưa có PC nào được ghép đôi",
             )
+            return
+        }
+
+        val preferred = allPaired.firstOrNull { it.deviceId == prefs.activePcId } ?: allPaired.first()
+        connectionJob?.cancel()
+        connectionJob = scope.launch(Dispatchers.IO) {
+            _connectionState.value = ConnectionUiState(
+                status = ConnectionStatus.CONNECTING,
+                activePc = preferred,
+                statusMessage = "Đang tìm máy tính đang bật…",
+            )
+            val discovered = lanDiscovery?.probeOnce(timeoutMs = 1200L).orEmpty()
+            val candidates = buildOrderedCandidates(preferred, allPaired, discovered)
+            for (candidate in candidates) {
+                if (!isActive) return@launch
+                val sock = tryDialTls(candidate, timeoutMs = 2000)
+                if (sock != null) {
+                    runConnectedSession(candidate, sock, allowSingleRetry = true)
+                    return@launch
+                }
+            }
+            enterPassiveWait(preferred, "Đang chờ tín hiệu kết nối từ máy tính…")
+        }
+    }
+
+    /**
+     * Handles an incoming UDP `connect_signal` / `announce` sent by a PC on the LAN.
+     * - Ignores unpaired PCs.
+     * - If currently disconnected: immediately dials TLS 1.3 back to this PC.
+     * - If already connected to another PC: ignores normal beacons; on `force_switch`,
+     *   verifies TLS 1.3 mTLS handshake with the new PC BEFORE dropping the old PC.
+     */
+    fun handlePcConnectSignal(signal: LanDiscovery.ConnectSignalEvent) {
+        val allPaired = prefs.getPairedPcs()
+        val matched = allPaired.firstOrNull {
+            it.deviceId == signal.pc.deviceId ||
+                (signal.pc.certFingerprintSha256.isNotEmpty() &&
+                    it.certFingerprintSha256.equals(signal.pc.certFingerprintSha256, ignoreCase = true))
+        } ?: return
+
+        val candidate = matched.copy(
+            deviceName = signal.pc.deviceName.ifBlank { matched.deviceName },
+            host = signal.pc.host,
+            controlPort = signal.pc.controlPort,
+            dataPort = if (signal.pc.dataPort > 0) signal.pc.dataPort else matched.dataPort,
+        )
+
+        val current = _connectionState.value
+        when (current.status) {
+            ConnectionStatus.CONNECTED -> {
+                if (current.activePc?.deviceId == candidate.deviceId) {
+                    // Already connected to this exact PC; persist updated IP if changed
+                    if (current.activePc.host != candidate.host) {
+                        _pairedPcs.value = prefs.upsertPairedPc(candidate)
+                    }
+                    return
+                }
+                if (!signal.forceSwitch) {
+                    // Background normal beacon from another PC: never hijack active session
+                    return
+                }
+                // User explicitly clicked "Kết nối ngay" on another paired PC -> anti-spoof TLS handover
+                if (handoverJob?.isActive == true) return
+                handoverJob = scope.launch(Dispatchers.IO) {
+                    val verifiedSock = tryDialTls(candidate, timeoutMs = 3000)
+                    if (verifiedSock != null) {
+                        Log.i(TAG, "Verified TLS handover to ${candidate.deviceName} (${candidate.host})")
+                        connectionJob?.cancel()
+                        closeSocketQuietly()
+                        connectionJob = scope.launch(Dispatchers.IO) {
+                            runConnectedSession(candidate, verifiedSock, allowSingleRetry = true)
+                        }
+                    } else {
+                        Log.w(TAG, "Ignored force_switch handover: TLS handshake failed for ${candidate.deviceName}")
+                    }
+                }
+            }
+            ConnectionStatus.CONNECTING -> {
+                // Already connecting; avoid thrashing unless forceSwitch targets a different PC
+                if (current.activePc?.deviceId == candidate.deviceId && current.activePc.host == candidate.host) {
+                    return
+                }
+                if (signal.forceSwitch) {
+                    connectToPc(candidate)
+                }
+            }
+            ConnectionStatus.DISCONNECTED, ConnectionStatus.ERROR -> {
+                connectToPc(candidate)
+            }
         }
     }
 
@@ -171,18 +261,22 @@ class ControlClientManager(
         _pairedPcs.value = remaining
         if (_connectionState.value.activePc?.deviceId == deviceId) {
             disconnect()
-            remaining.firstOrNull()?.let { connectToPc(it) }
+            if (remaining.isNotEmpty()) {
+                probeOnceAndConnect()
+            }
         }
     }
 
     fun disconnect() {
+        handoverJob?.cancel()
+        handoverJob = null
         connectionJob?.cancel()
         connectionJob = null
         closeSocketQuietly()
         _connectionState.value = ConnectionUiState(
             status = ConnectionStatus.DISCONNECTED,
             activePc = _connectionState.value.activePc,
-            statusMessage = "Đã ngắt kết nối",
+            statusMessage = "Đã ngắt kết nối — đang chờ tín hiệu từ máy tính",
         )
     }
 
@@ -302,180 +396,156 @@ class ControlClientManager(
         closeSocketQuietly()
 
         connectionJob = scope.launch(Dispatchers.IO) {
-            var preferredPc = pc
-            var phaseStartMs = System.currentTimeMillis()
-            var lowPowerBackoffMs = 15_000L
+            _connectionState.value = ConnectionUiState(
+                status = ConnectionStatus.CONNECTING,
+                activePc = pc,
+                statusMessage = "Đang kết nối tới ${pc.deviceName} (${pc.host})…",
+            )
+            val sock = tryDialTls(pc, timeoutMs = 3000)
+            if (sock != null) {
+                runConnectedSession(pc, sock, allowSingleRetry = true)
+            } else {
+                enterPassiveWait(pc, "Không kết nối được ${pc.deviceName} — đang chờ tín hiệu từ máy tính…")
+            }
+        }
+    }
 
-            while (isActive) {
-                val allPaired = prefs.getPairedPcs().ifEmpty { listOf(preferredPc) }
-                _pairedPcs.value = allPaired
-                val elapsedMs = System.currentTimeMillis() - phaseStartMs
+    private fun tryDialTls(pc: PairedPc, timeoutMs: Int): SSLSocket? {
+        return try {
+            val sslCtx = TlsIdentity.buildClientSslContext(pc.certFingerprintSha256)
+            (sslCtx.socketFactory.createSocket() as SSLSocket).apply {
+                tcpNoDelay = true
+                keepAlive = true
+                enabledProtocols = arrayOf("TLSv1.3")
+                connect(InetSocketAddress(pc.host, pc.controlPort), timeoutMs)
+                startHandshake()
+            }
+        } catch (e: Throwable) {
+            Log.d(TAG, "TLS dial failed for ${pc.deviceName} (${pc.host}:${pc.controlPort}): ${e.message}")
+            null
+        }
+    }
 
-                // Choose candidate PCs for this attempt based on the 3-phase schedule:
-                // - Phase 1 (0..3s): retry ONLY preferredPc (avoid switching on transient Wi-Fi blips)
-                // - Phase 2 (3..30s): UDP probe to refresh DHCP IPs, then try ALL paired PCs
-                // - Phase 3 (>30s): battery-saver backoff (15s -> 30s -> 60s), one probe + cycle paired PCs
-                val candidates: List<PairedPc> = if (elapsedMs < QUICK_RETRY_SAME_PC_MS) {
-                    listOf(preferredPc)
-                } else {
-                    val discovered = lanDiscovery?.probeOnce(timeoutMs = 1200L).orEmpty()
-                    buildOrderedCandidates(preferredPc, allPaired, discovered)
-                }
+    private fun enterPassiveWait(lastPc: PairedPc?, message: String) {
+        closeSocketQuietly()
+        _connectionState.value = ConnectionUiState(
+            status = ConnectionStatus.DISCONNECTED,
+            activePc = lastPc,
+            statusMessage = message,
+        )
+    }
 
-                var connectedSocket: SSLSocket? = null
-                var connectedPc: PairedPc? = null
+    private suspend fun runConnectedSession(
+        initialPc: PairedPc,
+        initialSocket: SSLSocket,
+        allowSingleRetry: Boolean,
+    ) {
+        var pcNow = initialPc
+        var socketNow: SSLSocket? = initialSocket
+        var retriedOnce = false
 
-                for (candidate in candidates) {
-                    if (!isActive) break
-                    _connectionState.value = ConnectionUiState(
-                        status = ConnectionStatus.CONNECTING,
-                        activePc = candidate,
-                        statusMessage = "Đang kết nối tới ${candidate.deviceName} (${candidate.host})…",
-                    )
+        while (kotlinx.coroutines.currentCoroutineContext().isActive) {
+            val sock = socketNow ?: break
+            socketNow = null
 
-                    val connectTimeoutMs = if (elapsedMs < QUICK_RETRY_SAME_PC_MS) 2500 else 2000
-                    try {
-                        val sslCtx = TlsIdentity.buildClientSslContext(candidate.certFingerprintSha256)
-                        val sock = (sslCtx.socketFactory.createSocket() as SSLSocket).apply {
-                            tcpNoDelay = true
-                            keepAlive = true
-                            enabledProtocols = arrayOf("TLSv1.3")
-                            connect(InetSocketAddress(candidate.host, candidate.controlPort), connectTimeoutMs)
-                            startHandshake()
-                        }
-                        connectedSocket = sock
-                        connectedPc = candidate
-                        break
-                    } catch (e: Throwable) {
-                        Log.d(TAG, "Connect failed for ${candidate.deviceName} (${candidate.host}): ${e.message}")
-                        // If still inside Phase 1 (0..3s) and preferredPc failed, move promptly
-                        if (elapsedMs < QUICK_RETRY_SAME_PC_MS) {
-                            break
-                        }
-                    }
-                }
+            // Persist updated IP/port (e.g., DHCP change) and lock onto this PC.
+            _pairedPcs.value = prefs.upsertPairedPc(pcNow)
+            prefs.activePcId = pcNow.deviceId
 
-                if (connectedSocket == null || connectedPc == null) {
-                    val totalElapsed = System.currentTimeMillis() - phaseStartMs
-                    val sleepMs = when {
-                        totalElapsed < QUICK_RETRY_SAME_PC_MS -> 1000L
-                        totalElapsed < FAILOVER_WINDOW_MS -> 2000L
-                        else -> {
-                            val current = lowPowerBackoffMs
-                            lowPowerBackoffMs = (lowPowerBackoffMs * 2).coerceAtMost(MAX_LOW_POWER_BACKOFF_MS)
-                            current
-                        }
-                    }
-                    _connectionState.value = ConnectionUiState(
-                        status = ConnectionStatus.ERROR,
-                        activePc = preferredPc,
-                        statusMessage = if (totalElapsed < FAILOVER_WINDOW_MS) {
-                            "Đang tự tìm máy tính đã ghép đôi…"
-                        } else {
-                            "Không tìm thấy PC nào đang bật. Tự thử lại sau ${sleepMs / 1000}s…"
-                        },
-                    )
-                    val nudged = kotlinx.coroutines.withTimeoutOrNull(sleepMs) {
-                        reconnectNudge.receive()
-                        true
-                    } ?: false
-                    if (nudged) {
-                        // Reset to fast phase when Wi-Fi becomes available or app opens
-                        phaseStartMs = System.currentTimeMillis()
-                        lowPowerBackoffMs = 15_000L
-                    }
-                    continue
-                }
+            try {
+                activeSocket = sock
+                activeOut = DataOutputStream(sock.outputStream)
+                val input = DataInputStream(sock.inputStream)
 
-                // Connected! Persist updated IP/port (e.g., DHCP change) and lock onto this PC.
-                val pcNow = connectedPc
-                preferredPc = pcNow
-                _pairedPcs.value = prefs.upsertPairedPc(pcNow)
-                prefs.activePcId = pcNow.deviceId
+                _connectionState.value = ConnectionUiState(
+                    status = ConnectionStatus.CONNECTED,
+                    activePc = pcNow,
+                    statusMessage = "Đã kết nối với ${pcNow.deviceName}",
+                )
 
-                try {
-                    activeSocket = connectedSocket
-                    activeOut = DataOutputStream(connectedSocket.outputStream)
-                    val input = DataInputStream(connectedSocket.inputStream)
+                // Send Hello, current active UI subscriptions, and Storage VFS status
+                sendEnvelope(
+                    newEnvelopeBuilder()
+                        .setHello(
+                            Hello.newBuilder()
+                                .setDeviceId(prefs.deviceId)
+                                .setDeviceName(prefs.deviceName)
+                                .setPlatform(Platform.PLATFORM_ANDROID)
+                                .setProtocolVersion(1)
+                        )
+                        .build()
+                )
+                sendCurrentSubscriptions()
+                sendStorageStatusUpdate()
 
-                    phaseStartMs = System.currentTimeMillis()
-                    lowPowerBackoffMs = 15_000L
-                    _connectionState.value = ConnectionUiState(
-                        status = ConnectionStatus.CONNECTED,
-                        activePc = pcNow,
-                        statusMessage = "Đã kết nối với ${pcNow.deviceName}",
-                    )
-
-                    // Send Hello + sync current active UI subscriptions (no unnecessary polling on connect)
-                    sendEnvelope(
-                        newEnvelopeBuilder()
-                            .setHello(
-                                Hello.newBuilder()
-                                    .setDeviceId(prefs.deviceId)
-                                    .setDeviceName(prefs.deviceName)
-                                    .setPlatform(Platform.PLATFORM_ANDROID)
-                                    .setProtocolVersion(1)
-                            )
-                            .build()
-                    )
-                    sendCurrentSubscriptions()
-
-                    // Lightweight 30s Heartbeat to keep TLS connection alive in background
-                    val pingJob = launch {
-                        var seq = 1L
-                        while (isActive) {
-                            delay(30_000)
+                // Lightweight 30s Heartbeat to keep TLS connection alive in background
+                val pingJob = scope.launch(Dispatchers.IO) {
+                    var seq = 1L
+                    while (isActive) {
+                        delay(30_000)
+                        runCatching {
                             sendEnvelope(
                                 newEnvelopeBuilder()
                                     .setPing(Ping.newBuilder().setSeq(seq++))
                                     .build()
                             )
-                        }
+                        }.onFailure { break }
                     }
+                }
 
-                    // On-demand Phone Telemetry: ONLY polls every 15s while Desktop window is visible!
-                    val phoneTelJob = launch {
-                        var periodicJob: Job? = null
-                        _desktopWantsPhoneTelemetry.collect { wantsLive ->
-                            periodicJob?.cancel()
-                            periodicJob = null
-                            if (wantsLive) {
-                                periodicJob = launch {
-                                    while (isActive) {
-                                        runCatching {
-                                            val tel = PhoneTelemetryCollector.collect(context)
-                                            sendEnvelope(newEnvelopeBuilder().setPhoneTelemetry(tel).build())
-                                        }
-                                        delay(15_000)
+                // On-demand Phone Telemetry: ONLY polls every 15s while Desktop window is visible!
+                val phoneTelJob = scope.launch(Dispatchers.IO) {
+                    var periodicJob: Job? = null
+                    _desktopWantsPhoneTelemetry.collect { wantsLive ->
+                        periodicJob?.cancel()
+                        periodicJob = null
+                        if (wantsLive) {
+                            periodicJob = launch {
+                                while (isActive) {
+                                    runCatching {
+                                        val tel = PhoneTelemetryCollector.collect(context)
+                                        sendEnvelope(newEnvelopeBuilder().setPhoneTelemetry(tel).build())
                                     }
+                                    delay(15_000)
                                 }
                             }
                         }
                     }
-
-                    try {
-                        while (isActive) {
-                            val bytes = ProtoFraming.readFrameBytes(input)
-                            val env = Envelope.parseFrom(bytes)
-                            handleInboundEnvelope(pcNow, env)
-                        }
-                    } finally {
-                        pingJob.cancel()
-                        phoneTelJob.cancel()
-                    }
-                } catch (e: Throwable) {
-                    Log.w(TAG, "Control connection dropped: ${e.message}")
-                    closeSocketQuietly()
-                    // Start fresh 3-phase reconnect timer from this drop
-                    phaseStartMs = System.currentTimeMillis()
-                    lowPowerBackoffMs = 15_000L
-                    _connectionState.value = ConnectionUiState(
-                        status = ConnectionStatus.ERROR,
-                        activePc = pcNow,
-                        statusMessage = "Mất kết nối với ${pcNow.deviceName}. Đang tự kết nối lại…",
-                    )
-                    delay(1000L)
                 }
+
+                try {
+                    while (kotlinx.coroutines.currentCoroutineContext().isActive) {
+                        val bytes = ProtoFraming.readFrameBytes(input)
+                        val env = Envelope.parseFrom(bytes)
+                        handleInboundEnvelope(pcNow, env)
+                    }
+                } finally {
+                    pingJob.cancel()
+                    phoneTelJob.cancel()
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "Control connection dropped: ${e.message}")
+                closeSocketQuietly()
+                if (!kotlinx.coroutines.currentCoroutineContext().isActive) break
+
+                if (allowSingleRetry && !retriedOnce) {
+                    retriedOnce = true
+                    _connectionState.value = ConnectionUiState(
+                        status = ConnectionStatus.CONNECTING,
+                        activePc = pcNow,
+                        statusMessage = "Đang thử nối lại ${pcNow.deviceName}…",
+                    )
+                    delay(1500L)
+                    val retrySock = tryDialTls(pcNow, timeoutMs = 2500)
+                    if (retrySock != null) {
+                        socketNow = retrySock
+                        retriedOnce = false
+                        continue
+                    }
+                }
+
+                enterPassiveWait(pcNow, "Mất kết nối — đang chờ tín hiệu kết nối từ máy tính…")
+                break
             }
         }
     }
@@ -616,6 +686,15 @@ class ControlClientManager(
             }
             Envelope.PayloadCase.FEATURE_SUBSCRIPTION -> {
                 _desktopWantsPhoneTelemetry.value = env.featureSubscription.phoneTelemetryLive
+            }
+            Envelope.PayloadCase.VFS_REQUEST -> {
+                val req = env.vfsRequest
+                scope.launch(Dispatchers.IO) {
+                    val resp = storageVfs.handleRequest(req)
+                    runCatching {
+                        sendEnvelope(newEnvelopeBuilder().setVfsResponse(resp).build())
+                    }
+                }
             }
             else -> {}
         }
@@ -826,6 +905,15 @@ class ControlClientManager(
         sendAsync(newEnvelopeBuilder().setPhoneTelemetry(tel).build())
     }
 
+    fun sendStorageStatusUpdate() {
+        scope.launch(Dispatchers.IO) {
+            val status = storageVfs.buildStorageStatus()
+            runCatching {
+                sendEnvelope(newEnvelopeBuilder().setStorageStatus(status).build())
+            }
+        }
+    }
+
     fun sendFileCancel(transferId: String, reason: String = "Cancelled by user") {
         sendAsync(
             newEnvelopeBuilder()
@@ -862,8 +950,5 @@ class ControlClientManager(
 
     companion object {
         private const val TAG = "ControlClientManager"
-        private const val QUICK_RETRY_SAME_PC_MS = 3_000L
-        private const val FAILOVER_WINDOW_MS = 30_000L
-        private const val MAX_LOW_POWER_BACKOFF_MS = 60_000L
     }
 }

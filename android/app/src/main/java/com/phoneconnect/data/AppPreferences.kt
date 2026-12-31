@@ -31,6 +31,14 @@ class AppPreferences(context: Context) {
         get() = prefs.getBoolean(KEY_VOLUME_SLIDES, true)
         set(value) = prefs.edit().putBoolean(KEY_VOLUME_SLIDES, value).apply()
 
+    var storageSharingEnabled: Boolean
+        get() = prefs.getBoolean(KEY_STORAGE_SHARING_ENABLED, true)
+        set(value) = prefs.edit().putBoolean(KEY_STORAGE_SHARING_ENABLED, value).apply()
+
+    var storageReadOnly: Boolean
+        get() = prefs.getBoolean(KEY_STORAGE_READ_ONLY, false)
+        set(value) = prefs.edit().putBoolean(KEY_STORAGE_READ_ONLY, value).apply()
+
     fun getPairedPcs(): List<PairedPc> {
         val raw = prefs.getString(KEY_PAIRED_PCS, null) ?: return emptyList()
         return runCatching { json.decodeFromString<List<PairedPc>>(raw) }.getOrDefault(emptyList())
@@ -76,5 +84,7 @@ class AppPreferences(context: Context) {
         private const val KEY_TOUCHPAD_SENSITIVITY = "touchpad_sensitivity"
         private const val KEY_VOLUME_SLIDES = "volume_slides"
         private const val KEY_BLOCKED_NOTIF_PKGS = "blocked_notif_pkgs"
+        private const val KEY_STORAGE_SHARING_ENABLED = "storage_sharing_enabled"
+        private const val KEY_STORAGE_READ_ONLY = "storage_read_only"
     }
 }

@@ -266,10 +266,7 @@ fun PhoneConnectRoot(
             inputActive = inputActive,
         )
 
-        val needDiscovery = isForeground && (
-            selectedTab == NavTab.Settings.ordinal ||
-                connectionState.status != ConnectionStatus.CONNECTED
-            )
+        val needDiscovery = isForeground && selectedTab == NavTab.Settings.ordinal
         if (needDiscovery) {
             app.lanDiscovery.start()
         } else {

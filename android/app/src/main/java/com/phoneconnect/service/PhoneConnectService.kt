@@ -67,7 +67,10 @@ class PhoneConnectService : Service() {
 
         registerNetworkReconnectCallback(app)
         registerPassiveBatteryThresholdReceiver(app)
-        app.controlClient.connectActivePc()
+        app.lanDiscovery.startSignalListener { signal ->
+            app.controlClient.handlePcConnectSignal(signal)
+        }
+        app.controlClient.probeOnceAndConnect()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -79,7 +82,7 @@ class PhoneConnectService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_RECONNECT -> {
-                app.controlClient.connectActivePc()
+                app.controlClient.probeOnceAndConnect()
             }
         }
         return START_STICKY
@@ -89,7 +92,9 @@ class PhoneConnectService : Service() {
         unregisterNetworkCallback()
         batteryReceiver?.let { runCatching { unregisterReceiver(it) } }
         batteryReceiver = null
-        (application as PhoneConnectApp).lanDiscovery.stop()
+        val app = application as PhoneConnectApp
+        app.lanDiscovery.stopSignalListener()
+        app.lanDiscovery.stop()
         serviceScope.cancel()
         super.onDestroy()
     }

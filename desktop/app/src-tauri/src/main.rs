@@ -26,6 +26,8 @@ use phone_connect_os::handler::{DesktopControlHandler, DesktopUiEvent};
 use phone_connect_os::media_sync::spawn_media_watcher;
 use phone_connect_os::notifications::DesktopNotificationBridge;
 use phone_connect_os::telemetry::{spawn_telemetry_watcher, BatteryAlert, BatteryAlertTracker};
+use phone_connect_os::vfs::{StorageMountManager, StorageMountStatus, VfsClient};
+use phone_connect_os::vfs_cache::{VfsCache, VfsCacheStats};
 use qrcode::render::svg;
 use qrcode::QrCode;
 use serde::Serialize;
@@ -35,6 +37,13 @@ use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tokio::sync::{mpsc, watch, Mutex, RwLock};
 use tracing::{error, info};
 
+#[derive(Debug, Clone, Serialize)]
+struct ConnectedPhoneDto {
+    device_id: String,
+    device_name: String,
+    peer_ip: String,
+}
+
 struct AppState {
     config: Arc<RwLock<AppConfig>>,
     store: ConfigStore,
@@ -42,6 +51,10 @@ struct AppState {
     pairing: Arc<PairingManager>,
     clipboard: Arc<dyn ClipboardBackend>,
     clipboard_guard: Arc<ClipboardGuard>,
+    discovery: Mutex<Option<Arc<DiscoveryService>>>,
+    vfs_client: Arc<VfsClient>,
+    storage_mount: Arc<StorageMountManager>,
+    connected_phone: Mutex<Option<ConnectedPhoneDto>>,
     outbound_tx: Mutex<Option<tokio::sync::broadcast::Sender<Envelope>>>,
     notif_bridge: Mutex<Option<Arc<DesktopNotificationBridge>>>,
     notifications: Mutex<Vec<NotificationDto>>,
@@ -123,7 +136,9 @@ struct StatusResponse {
     cert_fingerprint_sha256: String,
     download_dir: String,
     allow_oneshot_commands: bool,
+    auto_mount_storage: bool,
     autostart_enabled: bool,
+    connected_phone: Option<ConnectedPhoneDto>,
     trusted_devices: Vec<TrustedDevice>,
 }
 
@@ -148,6 +163,7 @@ async fn get_status(state: State<'_, Arc<AppState>>) -> Result<StatusResponse, S
         .into_iter()
         .map(|ip| ip.to_string())
         .collect();
+    let connected_phone = state.connected_phone.lock().await.clone();
 
     Ok(StatusResponse {
         server_running: state.server_running,
@@ -159,9 +175,129 @@ async fn get_status(state: State<'_, Arc<AppState>>) -> Result<StatusResponse, S
         cert_fingerprint_sha256: state.identity.fingerprint_sha256.clone(),
         download_dir: cfg.download_dir.display().to_string(),
         allow_oneshot_commands: cfg.allow_oneshot_commands,
+        auto_mount_storage: cfg.auto_mount_storage,
         autostart_enabled: is_autostart_enabled(),
+        connected_phone,
         trusted_devices: cfg.trusted_devices.clone(),
     })
+}
+
+#[tauri::command]
+async fn send_connect_signal(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    send_connect_signal_inner(&state, true).await
+}
+
+async fn send_connect_signal_inner(state: &Arc<AppState>, force_switch: bool) -> Result<String, String> {
+    let discovery = state
+        .discovery
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "Dịch vụ Discovery chưa sẵn sàng".to_string())?;
+    let (device_name, target_ips, trusted_count) = {
+        let cfg = state.config.read().await;
+        (
+            cfg.device_name.clone(),
+            cfg.trusted_last_ips(),
+            cfg.trusted_devices.len(),
+        )
+    };
+    if trusted_count == 0 {
+        return Err("Chưa có điện thoại nào được ghép đôi".into());
+    }
+    discovery
+        .send_connect_signal(force_switch, &target_ips, Some(&device_name))
+        .await
+        .map_err(|e| format!("Không gửi được tín hiệu kết nối: {e}"))?;
+    Ok(format!(
+        "Đã gửi tín hiệu kết nối tới điện thoại (Broadcast + {} IP đã lưu)",
+        target_ips.len()
+    ))
+}
+
+#[tauri::command]
+async fn get_storage_status(state: State<'_, Arc<AppState>>) -> Result<StorageMountStatus, String> {
+    Ok(state.storage_mount.status().await)
+}
+
+#[tauri::command]
+async fn mount_phone_storage(
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+) -> Result<StorageMountStatus, String> {
+    let phone = state
+        .connected_phone
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "Chưa có điện thoại nào đang kết nối".to_string())?;
+    let cur = state.storage_mount.status().await;
+    if !cur.available_on_phone {
+        return Err(cur
+            .last_error
+            .unwrap_or_else(|| "Điện thoại chưa bật chia sẻ bộ nhớ hoặc chưa cấp quyền All Files Access".into()));
+    }
+    let mounted = state
+        .storage_mount
+        .mount(&phone.device_name, cur.read_only)
+        .await?;
+    let _ = app.emit("storage-status-changed", mounted.clone());
+    Ok(mounted)
+}
+
+#[tauri::command]
+async fn unmount_phone_storage(
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+) -> Result<StorageMountStatus, String> {
+    state.storage_mount.unmount().await;
+    let status = state.storage_mount.status().await;
+    let _ = app.emit("storage-status-changed", status.clone());
+    Ok(status)
+}
+
+#[tauri::command]
+async fn open_phone_storage(
+    state: State<'_, Arc<AppState>>,
+    app: AppHandle,
+) -> Result<(), String> {
+    open_phone_storage_inner(&state, &app).await
+}
+
+#[tauri::command]
+async fn get_vfs_cache_stats(state: State<'_, Arc<AppState>>) -> Result<VfsCacheStats, String> {
+    let cache = state.storage_mount.cache();
+    tokio::task::spawn_blocking(move || cache.stats())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn clear_vfs_cache(state: State<'_, Arc<AppState>>) -> Result<VfsCacheStats, String> {
+    Ok(state.storage_mount.cache().clear_all().await)
+}
+
+async fn open_phone_storage_inner(state: &Arc<AppState>, app: &AppHandle) -> Result<(), String> {
+    let status = state.storage_mount.status().await;
+    if !status.mounted {
+        let phone = state
+            .connected_phone
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| "Chưa có điện thoại nào đang kết nối".to_string())?;
+        if !status.available_on_phone {
+            return Err(status
+                .last_error
+                .unwrap_or_else(|| "Hãy bật Chia sẻ bộ nhớ và cấp quyền All Files Access trên điện thoại".into()));
+        }
+        let mounted = state
+            .storage_mount
+            .mount(&phone.device_name, status.read_only)
+            .await?;
+        let _ = app.emit("storage-status-changed", mounted);
+    }
+    state.storage_mount.open_in_file_manager().await
 }
 
 #[tauri::command]
@@ -231,6 +367,7 @@ async fn update_settings(
     download_dir: String,
     allow_oneshot_commands: bool,
     autostart_enabled: bool,
+    auto_mount_storage: Option<bool>,
 ) -> Result<(), String> {
     let mut cfg = state.config.write().await;
     if !device_name.trim().is_empty() {
@@ -240,6 +377,9 @@ async fn update_settings(
         cfg.download_dir = PathBuf::from(download_dir.trim());
     }
     cfg.allow_oneshot_commands = allow_oneshot_commands;
+    if let Some(auto_mount) = auto_mount_storage {
+        cfg.auto_mount_storage = auto_mount;
+    }
     set_autostart_enabled(autostart_enabled)?;
     state.store.save(&cfg).map_err(|e| e.to_string())
 }
@@ -669,12 +809,26 @@ async fn push_desktop_subscription(state: &Arc<AppState>) {
 
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "show", "Mở Phone Connect", true, None::<&str>)?;
+    let connect_item =
+        MenuItem::with_id(app, "connect_now", "Kết nối ngay (Gửi tín hiệu tới ĐT)", true, None::<&str>)?;
+    let open_storage_item =
+        MenuItem::with_id(app, "open_storage", "Mở bộ nhớ điện thoại (Dolphin / Explorer)", true, None::<&str>)?;
     let send_clip_item =
         MenuItem::with_id(app, "send_clipboard", "Gửi Clipboard sang điện thoại", true, None::<&str>)?;
     let find_phone_item =
         MenuItem::with_id(app, "find_phone", "Tìm điện thoại (Đổ chuông)", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Thoát", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_item, &send_clip_item, &find_phone_item, &quit_item])?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &show_item,
+            &connect_item,
+            &open_storage_item,
+            &send_clip_item,
+            &find_phone_item,
+            &quit_item,
+        ],
+    )?;
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
@@ -682,6 +836,25 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => show_main_window(app),
+            "connect_now" => {
+                let state = Arc::clone(app.state::<Arc<AppState>>().inner());
+                tauri::async_runtime::spawn(async move {
+                    match send_connect_signal_inner(&state, true).await {
+                        Ok(msg) => info!("{msg}"),
+                        Err(e) => error!(error = %e, "Tray connect_now failed"),
+                    }
+                });
+            }
+            "open_storage" => {
+                let state = Arc::clone(app.state::<Arc<AppState>>().inner());
+                let app_h = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = open_phone_storage_inner(&state, &app_h).await {
+                        error!(error = %e, "Tray open_storage failed");
+                        send_desktop_alert_notification("Bộ nhớ điện thoại", &e);
+                    }
+                });
+            }
             "send_clipboard" => {
                 let state = Arc::clone(app.state::<Arc<AppState>>().inner());
                 tauri::async_runtime::spawn(async move {
@@ -699,7 +872,14 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     }
                 });
             }
-            "quit" => app.exit(0),
+            "quit" => {
+                let state = Arc::clone(app.state::<Arc<AppState>>().inner());
+                let app_h = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    state.storage_mount.unmount().await;
+                    app_h.exit(0);
+                });
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -746,6 +926,38 @@ fn bootstrap_services(app_handle: AppHandle) -> Result<Arc<AppState>, Box<dyn st
     let (input_backend, clipboard_backend, media_backend, command_backend) =
         create_platform_backends(Arc::clone(&config), store.clone());
     let clipboard_guard = Arc::new(ClipboardGuard::new());
+    let vfs_client = Arc::new(VfsClient::new());
+    let vfs_cache = Arc::new(VfsCache::default_location());
+    let storage_mount = Arc::new(StorageMountManager::new(
+        Arc::clone(&vfs_client),
+        Arc::clone(&vfs_cache),
+    ));
+
+    // Prune VFS temp cache files older than 3 days on startup and periodically every 6 hours
+    {
+        let cache_for_pruner = Arc::clone(&vfs_cache);
+        let mut rx_prune = shutdown_rx.clone();
+        tauri::async_runtime::spawn(async move {
+            let c0 = Arc::clone(&cache_for_pruner);
+            let _ = tokio::task::spawn_blocking(move || c0.prune_expired()).await;
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    changed = rx_prune.changed() => {
+                        if changed.is_err() || *rx_prune.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        let c = Arc::clone(&cache_for_pruner);
+                        let _ = tokio::task::spawn_blocking(move || c.prune_expired()).await;
+                    }
+                }
+            }
+        });
+    }
 
     let state = Arc::new(AppState {
         config,
@@ -754,6 +966,10 @@ fn bootstrap_services(app_handle: AppHandle) -> Result<Arc<AppState>, Box<dyn st
         pairing: Arc::clone(&pairing),
         clipboard: Arc::clone(&clipboard_backend),
         clipboard_guard: Arc::clone(&clipboard_guard),
+        discovery: Mutex::new(None),
+        vfs_client: Arc::clone(&vfs_client),
+        storage_mount: Arc::clone(&storage_mount),
+        connected_phone: Mutex::new(None),
         outbound_tx: Mutex::new(None),
         notif_bridge: Mutex::new(None),
         notifications: Mutex::new(Vec::new()),
@@ -792,7 +1008,7 @@ fn bootstrap_services(app_handle: AppHandle) -> Result<Arc<AppState>, Box<dyn st
         Arc::clone(&state.config),
         data_port,
     ));
-    let control_handler = Arc::new(DesktopControlHandler::new(
+    let control_handler = Arc::new(DesktopControlHandler::with_vfs(
         Arc::clone(&state.config),
         Arc::clone(&input_backend),
         Arc::clone(&clipboard_backend),
@@ -800,6 +1016,7 @@ fn bootstrap_services(app_handle: AppHandle) -> Result<Arc<AppState>, Box<dyn st
         Arc::clone(&media_backend),
         command_backend,
         Arc::clone(&file_transfer),
+        Arc::clone(&vfs_client),
     ));
 
     let mut ui_events_rx = control_handler.subscribe_ui_events();
@@ -809,6 +1026,55 @@ fn bootstrap_services(app_handle: AppHandle) -> Result<Arc<AppState>, Box<dyn st
         let mut alert_tracker = BatteryAlertTracker::default();
         while let Ok(evt) = ui_events_rx.recv().await {
             match evt {
+                DesktopUiEvent::PhoneConnected {
+                    device_id,
+                    device_name,
+                    peer_ip,
+                } => {
+                    let info = ConnectedPhoneDto {
+                        device_id,
+                        device_name,
+                        peer_ip,
+                    };
+                    *state_for_ui_events.connected_phone.lock().await = Some(info.clone());
+                    let _ = app_for_ui_events.emit("connection-status-changed", Some(info));
+                    let _ = app_for_ui_events.emit("trusted-devices-changed", ());
+                }
+                DesktopUiEvent::PhoneDisconnected { .. } => {
+                    *state_for_ui_events.connected_phone.lock().await = None;
+                    *state_for_ui_events.phone_telemetry.lock().await = None;
+                    state_for_ui_events.storage_mount.reset_on_disconnect().await;
+                    let storage_st = state_for_ui_events.storage_mount.status().await;
+                    let _ = app_for_ui_events.emit("connection-status-changed", Option::<ConnectedPhoneDto>::None);
+                    let _ = app_for_ui_events.emit("storage-status-changed", storage_st);
+                }
+                DesktopUiEvent::StorageStatusUpdated(status) => {
+                    state_for_ui_events
+                        .storage_mount
+                        .update_phone_storage_status(&status)
+                        .await;
+                    let auto_mount = state_for_ui_events.config.read().await.auto_mount_storage;
+                    if status.available && auto_mount {
+                        let phone_name = state_for_ui_events
+                            .connected_phone
+                            .lock()
+                            .await
+                            .as_ref()
+                            .map(|p| p.device_name.clone())
+                            .unwrap_or_else(|| "Android".to_string());
+                        if let Err(e) = state_for_ui_events
+                            .storage_mount
+                            .mount(&phone_name, status.read_only)
+                            .await
+                        {
+                            error!(error = %e, "Auto-mount phone storage failed");
+                        }
+                    } else if !status.available {
+                        state_for_ui_events.storage_mount.unmount().await;
+                    }
+                    let storage_st = state_for_ui_events.storage_mount.status().await;
+                    let _ = app_for_ui_events.emit("storage-status-changed", storage_st);
+                }
                 DesktopUiEvent::PhoneTelemetry(tel) => {
                     if let Some(alert) = alert_tracker.evaluate(&tel) {
                         match alert {
@@ -894,6 +1160,10 @@ fn bootstrap_services(app_handle: AppHandle) -> Result<Arc<AppState>, Box<dyn st
             Ok(server) => {
                 let outbound_tx = server.outbound_sender();
                 *state_for_srv.outbound_tx.lock().await = Some(outbound_tx.clone());
+                state_for_srv
+                    .vfs_client
+                    .set_outbound(Some(outbound_tx.clone()))
+                    .await;
 
                 // Periodically close the Wayland RemoteDesktop portal session if idle > 60s
                 // or if all Android clients disconnected.
@@ -976,6 +1246,8 @@ fn bootstrap_services(app_handle: AppHandle) -> Result<Arc<AppState>, Box<dyn st
     });
 
     let fp = identity.fingerprint_sha256.clone();
+    let state_for_disc = Arc::clone(&state);
+    let mut shutdown_rx_disc = state._shutdown_tx.subscribe();
     tauri::async_runtime::spawn(async move {
         let info = LocalDiscoveryInfo {
             device_id,
@@ -988,11 +1260,33 @@ fn bootstrap_services(app_handle: AppHandle) -> Result<Arc<AppState>, Box<dyn st
         };
         match DiscoveryService::start(info, true).await {
             Ok(service) => {
-                info!("DiscoveryService started (mDNS + UDP Broadcast)");
-                let _ = service.send_udp_announce().await;
-                // Keep service alive until process exits
-                std::future::pending::<()>().await;
-                drop(service);
+                let service = Arc::new(service);
+                *state_for_disc.discovery.lock().await = Some(Arc::clone(&service));
+                info!("DiscoveryService started (mDNS + PC-initiated ConnectSignal)");
+
+                // Initial ConnectSignal burst on startup to wake paired phones immediately
+                let _ = send_connect_signal_inner(&state_for_disc, false).await;
+
+                // Lightweight background beacon every 12s ONLY while disconnected & paired phones exist.
+                // Stops automatically (0 traffic) as soon as a phone connects!
+                let mut beacon_interval = tokio::time::interval(std::time::Duration::from_secs(12));
+                beacon_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                beacon_interval.tick().await; // consume immediate first tick
+                loop {
+                    tokio::select! {
+                        changed = shutdown_rx_disc.changed() => {
+                            if changed.is_err() || *shutdown_rx_disc.borrow() {
+                                break;
+                            }
+                        }
+                        _ = beacon_interval.tick() => {
+                            let is_connected = state_for_disc.connected_phone.lock().await.is_some();
+                            if !is_connected {
+                                let _ = send_connect_signal_inner(&state_for_disc, false).await;
+                            }
+                        }
+                    }
+                }
             }
             Err(e) => {
                 error!(error = %e, "Failed to start DiscoveryService");
@@ -1034,6 +1328,13 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_status,
+            send_connect_signal,
+            get_storage_status,
+            mount_phone_storage,
+            unmount_phone_storage,
+            open_phone_storage,
+            get_vfs_cache_stats,
+            clear_vfs_cache,
             start_qr_pairing,
             cancel_qr_pairing,
             respond_pin_pairing,

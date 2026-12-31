@@ -300,6 +300,16 @@ impl PairingManager {
         }
     }
 
+    pub async fn record_last_known_ip(&self, peer_cert_fp: &str, ip: std::net::IpAddr) {
+        if ip.is_loopback() || ip.is_unspecified() {
+            return;
+        }
+        let mut cfg = self.config.write().await;
+        if cfg.update_trusted_last_ip(peer_cert_fp, &ip.to_string()) {
+            let _ = self.store.save(&cfg);
+        }
+    }
+
     async fn trust_device(
         &self,
         device_id: &str,
@@ -307,6 +317,9 @@ impl PairingManager {
         peer_cert_fp: &str,
     ) -> CoreResult<()> {
         let mut cfg = self.config.write().await;
+        let prev_ip = cfg
+            .find_trusted_by_fingerprint(peer_cert_fp)
+            .and_then(|d| d.last_known_ip.clone());
         cfg.upsert_trusted_device(TrustedDevice {
             device_id: device_id.to_string(),
             device_name: if device_name.trim().is_empty() {
@@ -316,6 +329,7 @@ impl PairingManager {
             },
             cert_fingerprint_sha256: peer_cert_fp.to_ascii_lowercase(),
             paired_at_ms: now_ms(),
+            last_known_ip: prev_ip,
         });
         self.store.save(&cfg)?;
         Ok(())

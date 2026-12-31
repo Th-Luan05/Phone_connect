@@ -32,9 +32,17 @@ class LanDiscovery(
     private val peersMap = LinkedHashMap<String, DiscoveredPc>()
     private val json = Json { ignoreUnknownKeys = true }
 
+    data class ConnectSignalEvent(
+        val pc: DiscoveredPc,
+        val forceSwitch: Boolean,
+    )
+
     private var nsdManager: NsdManager? = null
     private var nsdListener: NsdManager.DiscoveryListener? = null
     private var udpJob: Job? = null
+    private var signalJob: Job? = null
+    @Volatile
+    private var signalSocket: DatagramSocket? = null
 
     @Serializable
     private data class UdpProbe(
@@ -52,6 +60,7 @@ class LanDiscovery(
         @SerialName("control_port") val controlPort: Int = 45679,
         @SerialName("data_port") val dataPort: Int = 45680,
         @SerialName("cert_fingerprint_sha256") val certFingerprintSha256: String = "",
+        @SerialName("force_switch") val forceSwitch: Boolean = false,
     )
 
     @Volatile
@@ -97,7 +106,11 @@ class LanDiscovery(
                             socket.receive(pkt)
                             val payload = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
                             val ann = runCatching { json.decodeFromString<UdpAnnounce>(payload) }.getOrNull()
-                            if (ann != null && ann.type == "announce" && ann.deviceId.isNotEmpty() && ann.deviceId != localDeviceId) {
+                            if (ann != null &&
+                                (ann.type == "announce" || ann.type == "connect_signal") &&
+                                ann.deviceId.isNotEmpty() &&
+                                ann.deviceId != localDeviceId
+                            ) {
                                 recordPeer(
                                     DiscoveredPc(
                                         deviceId = ann.deviceId,
@@ -118,6 +131,67 @@ class LanDiscovery(
             }
             _discovered.value
         }
+
+    /**
+     * Passive zero-polling UDP listener bound on port 45678 waiting for PC-initiated
+     * `connect_signal` (Broadcast or directed Unicast) or `announce` packets.
+     */
+    fun startSignalListener(onSignal: (ConnectSignalEvent) -> Unit) {
+        if (signalJob?.isActive == true) return
+        signalJob = scope.launch(Dispatchers.IO) {
+            val buf = ByteArray(4096)
+            while (isActive) {
+                try {
+                    val sock = DatagramSocket(null).apply {
+                        reuseAddress = true
+                        broadcast = true
+                        bind(java.net.InetSocketAddress(UDP_DISCOVERY_PORT))
+                    }
+                    signalSocket = sock
+                    sock.use { s ->
+                        while (isActive) {
+                            val pkt = DatagramPacket(buf, buf.size)
+                            s.receive(pkt)
+                            val payload = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+                            val ann = runCatching { json.decodeFromString<UdpAnnounce>(payload) }.getOrNull()
+                            if (ann != null &&
+                                (ann.type == "connect_signal" || ann.type == "announce") &&
+                                ann.deviceId.isNotEmpty() &&
+                                ann.deviceId != localDeviceId
+                            ) {
+                                val host = pkt.address.hostAddress ?: continue
+                                val pc = DiscoveredPc(
+                                    deviceId = ann.deviceId,
+                                    deviceName = ann.deviceName.ifBlank { "Desktop" },
+                                    platform = ann.platform,
+                                    host = host,
+                                    controlPort = ann.controlPort,
+                                    dataPort = ann.dataPort,
+                                    certFingerprintSha256 = ann.certFingerprintSha256,
+                                )
+                                recordPeer(pc)
+                                onSignal(ConnectSignalEvent(pc = pc, forceSwitch = ann.forceSwitch))
+                            }
+                        }
+                    }
+                } catch (e: Throwable) {
+                    if (isActive) {
+                        Log.w(TAG, "Passive signal listener interrupted: ${e.message}")
+                        kotlinx.coroutines.delay(5_000L)
+                    }
+                } finally {
+                    signalSocket = null
+                }
+            }
+        }
+    }
+
+    fun stopSignalListener() {
+        signalJob?.cancel()
+        signalJob = null
+        runCatching { signalSocket?.close() }
+        signalSocket = null
+    }
 
     fun stop() {
         isRunning = false
@@ -194,7 +268,11 @@ class LanDiscovery(
                             socket.receive(pkt)
                             val payload = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
                             val ann = runCatching { json.decodeFromString<UdpAnnounce>(payload) }.getOrNull()
-                            if (ann != null && ann.type == "announce" && ann.deviceId.isNotEmpty() && ann.deviceId != localDeviceId) {
+                            if (ann != null &&
+                                (ann.type == "announce" || ann.type == "connect_signal") &&
+                                ann.deviceId.isNotEmpty() &&
+                                ann.deviceId != localDeviceId
+                            ) {
                                 recordPeer(
                                     DiscoveredPc(
                                         deviceId = ann.deviceId,

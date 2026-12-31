@@ -14,6 +14,8 @@ pub struct TrustedDevice {
     pub device_name: String,
     pub cert_fingerprint_sha256: String,
     pub paired_at_ms: u64,
+    #[serde(default)]
+    pub last_known_ip: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,8 +45,15 @@ pub struct AppConfig {
     /// App packages or names muted from Phone <-> PC notification sync.
     #[serde(default)]
     pub blocked_notification_apps: Vec<String>,
+    /// Automatically mount phone storage as a virtual drive (Dolphin FUSE / Windows WebDAV) on connect.
+    #[serde(default = "default_true")]
+    pub auto_mount_storage: bool,
     pub trusted_devices: Vec<TrustedDevice>,
     pub preset_commands: Vec<PresetCommandConfig>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -60,6 +69,7 @@ impl Default for AppConfig {
             oneshot_timeout_secs: 30,
             wayland_restore_token: None,
             blocked_notification_apps: Vec::new(),
+            auto_mount_storage: true,
             trusted_devices: Vec::new(),
             preset_commands: default_presets(),
         }
@@ -95,6 +105,36 @@ impl AppConfig {
         let before = self.trusted_devices.len();
         self.trusted_devices.retain(|d| d.device_id != device_id);
         self.trusted_devices.len() != before
+    }
+
+    /// Updates `last_known_ip` for a trusted device if it changed. Returns `true` if modified.
+    pub fn update_trusted_last_ip(&mut self, fingerprint_hex: &str, ip: &str) -> bool {
+        if let Some(dev) = self
+            .trusted_devices
+            .iter_mut()
+            .find(|d| d.cert_fingerprint_sha256.eq_ignore_ascii_case(fingerprint_hex))
+        {
+            if dev.last_known_ip.as_deref() != Some(ip) {
+                dev.last_known_ip = Some(ip.to_string());
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Collects all unique last-known LAN IPs of paired devices for directed UDP wake signals.
+    pub fn trusted_last_ips(&self) -> Vec<std::net::IpAddr> {
+        let mut ips = Vec::new();
+        for dev in &self.trusted_devices {
+            if let Some(raw) = &dev.last_known_ip {
+                if let Ok(ip) = raw.parse::<std::net::IpAddr>() {
+                    if !ip.is_loopback() && !ip.is_unspecified() && !ips.contains(&ip) {
+                        ips.push(ip);
+                    }
+                }
+            }
+        }
+        ips
     }
 }
 

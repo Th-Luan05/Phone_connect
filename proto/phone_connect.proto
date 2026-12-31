@@ -65,6 +65,11 @@ message Envelope {
     NotificationDismiss notification_dismiss = 101;
     NotificationReplyRequest notification_reply_request = 102;
     NotificationReplyResponse notification_reply_response = 103;
+
+    // 10. Phone Storage Virtual Filesystem (Dolphin FUSE / Windows WebDAV)
+    StorageStatusUpdate storage_status = 110;
+    VfsRequest vfs_request = 111;
+    VfsResponse vfs_response = 112;
   }
 }
 
@@ -440,4 +445,145 @@ message NotificationReplyResponse {
   string reply_id = 1;
   bool success = 2;
   string error_message = 3;
+}
+
+// ============================================================================
+// 10. Phone Storage Virtual Filesystem (FUSE / Local WebDAV)
+// ============================================================================
+message StorageRootInfo {
+  // Stable virtual root segment, e.g. "Internal Storage" or "SD Card"
+  string name = 1;
+  uint64 total_bytes = 2;
+  uint64 available_bytes = 3;
+}
+
+message StorageStatusUpdate {
+  bool available = 1;
+  bool read_only = 2;
+  bool permission_granted = 3;
+  repeated StorageRootInfo roots = 4;
+}
+
+enum VfsErrorCode {
+  VFS_ERROR_NONE = 0;
+  VFS_ERROR_NOT_FOUND = 1;
+  VFS_ERROR_PERMISSION_DENIED = 2;
+  VFS_ERROR_ALREADY_EXISTS = 3;
+  VFS_ERROR_NOT_A_DIRECTORY = 4;
+  VFS_ERROR_IS_A_DIRECTORY = 5;
+  VFS_ERROR_NOT_EMPTY = 6;
+  VFS_ERROR_READ_ONLY = 7;
+  VFS_ERROR_INVALID_PATH = 8;
+  VFS_ERROR_IO = 9;
+}
+
+message VfsEntry {
+  string name = 1;
+  bool is_dir = 2;
+  uint64 size_bytes = 3;
+  uint64 modified_ms = 4;
+  bool read_only = 5;
+}
+
+message VfsStatRequest {
+  string path = 1;
+}
+
+message VfsListDirRequest {
+  string path = 1;
+}
+
+message VfsReadRequest {
+  string path = 1;
+  uint64 offset = 2;
+  uint32 length = 3;
+}
+
+message VfsWriteRequest {
+  string path = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+  bool create_if_missing = 4;
+  bool truncate = 5;
+}
+
+message VfsCreateRequest {
+  string path = 1;
+}
+
+message VfsTruncateRequest {
+  string path = 1;
+  uint64 size_bytes = 2;
+}
+
+message VfsMkdirRequest {
+  string path = 1;
+}
+
+message VfsRenameRequest {
+  string from_path = 1;
+  string to_path = 2;
+}
+
+message VfsDeleteRequest {
+  string path = 1;
+  bool recursive = 2;
+}
+
+message VfsStatFsRequest {
+  string path = 1;
+}
+
+message VfsRequest {
+  uint64 request_id = 1;
+  oneof op {
+    VfsStatRequest stat = 2;
+    VfsListDirRequest list_dir = 3;
+    VfsReadRequest read = 4;
+    VfsWriteRequest write = 5;
+    VfsCreateRequest create = 6;
+    VfsTruncateRequest truncate = 7;
+    VfsMkdirRequest mkdir = 8;
+    VfsRenameRequest rename = 9;
+    VfsDeleteRequest delete = 10;
+    VfsStatFsRequest stat_fs = 11;
+  }
+}
+
+message VfsStatResponse {
+  VfsEntry entry = 1;
+}
+
+message VfsListDirResponse {
+  repeated VfsEntry entries = 1;
+}
+
+message VfsReadResponse {
+  bytes data = 1;
+  bool eof = 2;
+}
+
+message VfsWriteResponse {
+  uint32 bytes_written = 1;
+}
+
+message VfsStatFsResponse {
+  uint64 total_bytes = 1;
+  uint64 available_bytes = 2;
+}
+
+message VfsEmptyResponse {}
+
+message VfsResponse {
+  uint64 request_id = 1;
+  VfsErrorCode error = 2;
+  string error_message = 3;
+  oneof result {
+    VfsStatResponse stat = 4;
+    VfsListDirResponse list_dir = 5;
+    VfsReadResponse read = 6;
+    VfsWriteResponse write = 7;
+    VfsStatFsResponse stat_fs = 8;
+    VfsEmptyResponse empty = 9;
+  }
 }

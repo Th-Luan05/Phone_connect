@@ -60,6 +60,17 @@ enum UdpDiscoveryPacket {
         cert_fingerprint_sha256: String,
         protocol_version: u32,
     },
+    ConnectSignal {
+        device_id: String,
+        device_name: String,
+        platform: String,
+        control_port: u16,
+        data_port: u16,
+        cert_fingerprint_sha256: String,
+        protocol_version: u32,
+        #[serde(default)]
+        force_switch: bool,
+    },
 }
 
 /// Returns non-loopback, non-link-local IPv4 addresses of this machine (falling back to 127.0.0.1).
@@ -210,6 +221,45 @@ impl DiscoveryService {
         Ok(())
     }
 
+    /// Sends a PC-initiated `ConnectSignal` to paired phones via LAN UDP Broadcast
+    /// AND directed UDP Unicast to each last-known phone IP (for reliable wake through Doze).
+    pub async fn send_connect_signal(
+        &self,
+        force_switch: bool,
+        target_ips: &[IpAddr],
+        device_name_override: Option<&str>,
+    ) -> CoreResult<()> {
+        let packet = make_connect_signal_packet(&self.local, force_switch, device_name_override);
+        let bytes = serde_json::to_vec(&packet)?;
+
+        let broadcast_target = SocketAddr::from((Ipv4Addr::BROADCAST, self.local.udp_port));
+        if let Err(e) = self.udp_socket.send_to(&bytes, broadcast_target).await {
+            debug!(error = %e, "UDP broadcast ConnectSignal failed");
+        }
+
+        for ip in target_ips {
+            if let IpAddr::V4(v4) = ip {
+                let target = SocketAddr::from((*v4, self.local.udp_port));
+                if let Err(e) = self.udp_socket.send_to(&bytes, target).await {
+                    debug!(target = %target, error = %e, "UDP unicast ConnectSignal failed");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends a `ConnectSignal` directly to a specific socket address (useful for tests/directed wake).
+    pub async fn send_connect_signal_to(
+        &self,
+        target: SocketAddr,
+        force_switch: bool,
+    ) -> CoreResult<()> {
+        let packet = make_connect_signal_packet(&self.local, force_switch, None);
+        let bytes = serde_json::to_vec(&packet)?;
+        self.udp_socket.send_to(&bytes, target).await?;
+        Ok(())
+    }
+
     pub async fn peers(&self) -> Vec<DiscoveredPeer> {
         self.peers.read().await.values().cloned().collect()
     }
@@ -252,6 +302,25 @@ fn make_announce_packet(local: &LocalDiscoveryInfo) -> UdpDiscoveryPacket {
     }
 }
 
+fn make_connect_signal_packet(
+    local: &LocalDiscoveryInfo,
+    force_switch: bool,
+    device_name_override: Option<&str>,
+) -> UdpDiscoveryPacket {
+    UdpDiscoveryPacket::ConnectSignal {
+        device_id: local.device_id.clone(),
+        device_name: device_name_override
+            .map(ToString::to_string)
+            .unwrap_or_else(|| local.device_name.clone()),
+        platform: local.platform.clone(),
+        control_port: local.control_port,
+        data_port: local.data_port,
+        cert_fingerprint_sha256: local.cert_fingerprint_sha256.clone(),
+        protocol_version: PROTOCOL_VERSION,
+        force_switch,
+    }
+}
+
 async fn handle_udp_datagram(
     sock: &UdpSocket,
     local: &LocalDiscoveryInfo,
@@ -283,6 +352,16 @@ async fn handle_udp_datagram(
             data_port,
             cert_fingerprint_sha256,
             protocol_version,
+        }
+        | UdpDiscoveryPacket::ConnectSignal {
+            device_id,
+            device_name,
+            platform,
+            control_port,
+            data_port,
+            cert_fingerprint_sha256,
+            protocol_version,
+            ..
         } => {
             if device_id == local.device_id {
                 return;
@@ -497,6 +576,56 @@ mod tests {
         assert_eq!(discovered.via, DiscoverySource::UdpBroadcast);
 
         scanner.shutdown();
+        host.shutdown();
+    }
+
+    #[tokio::test]
+    async fn udp_connect_signal_unicast_roundtrip() {
+        let host = DiscoveryService::start(
+            LocalDiscoveryInfo {
+                device_id: "pc-signal".into(),
+                device_name: "Fedora Workstation".into(),
+                platform: "linux_wayland".into(),
+                control_port: 45679,
+                data_port: 45680,
+                cert_fingerprint_sha256: "112233".into(),
+                udp_port: 0,
+            },
+            false,
+        )
+        .await
+        .unwrap();
+
+        let phone_listener = DiscoveryService::start(
+            LocalDiscoveryInfo {
+                device_id: "phone-passive".into(),
+                device_name: "Pixel".into(),
+                platform: "android".into(),
+                control_port: 0,
+                data_port: 0,
+                cert_fingerprint_sha256: "445566".into(),
+                udp_port: 0,
+            },
+            false,
+        )
+        .await
+        .unwrap();
+
+        let mut events = phone_listener.subscribe();
+        let phone_port = phone_listener.udp_local_addr().unwrap().port();
+        host.send_connect_signal_to(SocketAddr::from((Ipv4Addr::LOCALHOST, phone_port)), true)
+            .await
+            .unwrap();
+
+        let discovered = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(discovered.device_id, "pc-signal");
+        assert_eq!(discovered.device_name, "Fedora Workstation");
+        assert_eq!(discovered.control_port, 45679);
+
+        phone_listener.shutdown();
         host.shutdown();
     }
 }

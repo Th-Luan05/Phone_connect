@@ -1,6 +1,8 @@
 package com.phoneconnect.ui.tools
 
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -14,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
@@ -62,6 +65,11 @@ fun ToolsScreen(
     var notifGranted by remember {
         mutableStateOf(PhoneNotificationListener.isPermissionGranted(context))
     }
+    var storageGranted by remember {
+        mutableStateOf(app.controlClient.storageVfs.hasAllFilesPermission())
+    }
+    var storageEnabled by remember { mutableStateOf(app.prefs.storageSharingEnabled) }
+    var storageReadOnly by remember { mutableStateOf(app.prefs.storageReadOnly) }
     val seenApps by PhoneNotificationListener.seenApps.collectAsState()
     var blockedPkgs by remember { mutableStateOf(app.prefs.getBlockedNotificationPackages()) }
 
@@ -69,6 +77,11 @@ fun ToolsScreen(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 notifGranted = PhoneNotificationListener.isPermissionGranted(context)
+                val nowGranted = app.controlClient.storageVfs.hasAllFilesPermission()
+                if (nowGranted != storageGranted) {
+                    storageGranted = nowGranted
+                    app.controlClient.sendStorageStatusUpdate()
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -159,7 +172,85 @@ fun ToolsScreen(
             }
         }
 
-        // 2. Cài đặt thông báo & Bộ lọc ứng dụng
+        // 2. Chia sẻ bộ nhớ điện thoại (Dolphin / File Explorer)
+        item(key = "section_storage_vfs") {
+            val roots = remember(storageGranted) { app.controlClient.storageVfs.discoverRoots() }
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Chia sẻ bộ nhớ điện thoại (Ổ đĩa ảo)", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        if (storageGranted) {
+                            val rootNames = roots.joinToString(", ") { it.name }.ifEmpty { "Internal Storage" }
+                            "Đã cấp quyền All Files Access ($rootNames) — hiển thị như ổ USB trong Dolphin / File Explorer."
+                        } else {
+                            "Cần cấp quyền truy cập tất cả tệp (All Files Access) để hiển thị bộ nhớ điện thoại thành ổ đĩa trên máy tính."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Button(onClick = {
+                        runCatching {
+                            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                Intent(
+                                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                    Uri.parse("package:${context.packageName}"),
+                                )
+                            } else {
+                                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+                            }
+                            context.startActivity(intent)
+                        }.onFailure {
+                            runCatching {
+                                context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                            }
+                        }
+                    }) {
+                        Icon(Icons.Default.Folder, contentDescription = null)
+                        Spacer(Modifier.padding(4.dp))
+                        Text(if (storageGranted) "Quản lý quyền bộ nhớ" else "Cấp quyền truy cập tất cả tệp")
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Bật chia sẻ bộ nhớ lên PC", style = MaterialTheme.typography.bodyMedium)
+                            Text("Tự gắn ổ đĩa khi kết nối với máy tính đã ghép đôi", style = MaterialTheme.typography.bodySmall)
+                        }
+                        Switch(
+                            checked = storageEnabled,
+                            onCheckedChange = { enabled ->
+                                storageEnabled = enabled
+                                app.prefs.storageSharingEnabled = enabled
+                                app.controlClient.sendStorageStatusUpdate()
+                            },
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Chế độ chỉ đọc (Read-Only)", style = MaterialTheme.typography.bodyMedium)
+                            Text("Chặn ghi, đổi tên và xóa tệp từ máy tính", style = MaterialTheme.typography.bodySmall)
+                        }
+                        Switch(
+                            checked = storageReadOnly,
+                            onCheckedChange = { ro ->
+                                storageReadOnly = ro
+                                app.prefs.storageReadOnly = ro
+                                app.controlClient.sendStorageStatusUpdate()
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        // 3. Cài đặt thông báo & Bộ lọc ứng dụng
         item(key = "section_notifications") {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {

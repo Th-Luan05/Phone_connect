@@ -16,7 +16,9 @@
         </div>
       </div>
       <div class="topbar-actions">
-        <button id="btn-send-clipboard" class="btn btn-primary" title="Gửi nội dung Clipboard vừa copy sang điện thoại">Gửi Clipboard sang ĐT</button>
+        <button id="btn-connect-now" class="btn btn-primary" title="Gửi tín hiệu đánh thức và kết nối ngay tới điện thoại đã ghép đôi">Kết nối ngay</button>
+        <button id="btn-open-storage" class="btn btn-secondary" title="Mở bộ nhớ điện thoại trong Dolphin / File Explorer">Mở bộ nhớ ĐT</button>
+        <button id="btn-send-clipboard" class="btn btn-secondary" title="Gửi nội dung Clipboard vừa copy sang điện thoại">Gửi Clipboard</button>
         <button id="btn-refresh" class="btn btn-secondary" title="Làm mới">Làm mới</button>
       </div>
     </header>
@@ -91,6 +93,29 @@
               <button id="btn-cancel-qr" class="btn btn-secondary hidden">Hủy mã</button>
             </div>
           </div>
+        </div>
+
+        <div class="card" style="margin-top: 16px;">
+          <div class="card-header">
+            <h2>Bộ nhớ điện thoại (Ổ đĩa ảo Dolphin / File Explorer)</h2>
+            <span id="storage-status-badge" class="badge">Chưa gắn</span>
+          </div>
+          <dl class="info-list">
+            <div>
+              <dt>Đường dẫn ổ đĩa</dt>
+              <dd id="storage-mount-point" class="mono small">—</dd>
+            </div>
+            <div>
+              <dt>Phân vùng & Dung lượng</dt>
+              <dd id="storage-roots">—</dd>
+            </div>
+          </dl>
+          <div class="btn-row" style="margin-top: 12px;">
+            <button id="btn-storage-open" class="btn btn-primary">Mở trong Dolphin / Explorer</button>
+            <button id="btn-storage-mount" class="btn btn-secondary">Gắn ổ đĩa</button>
+            <button id="btn-storage-unmount" class="btn btn-danger hidden">Tháo ổ đĩa</button>
+          </div>
+          <p id="storage-status-msg" class="muted small" style="margin-top: 8px;"></p>
         </div>
 
         <div class="card" style="margin-top: 16px;">
@@ -183,6 +208,15 @@
               <input type="text" id="input-download-dir" required />
             </label>
             <label class="toggle">
+              <input type="checkbox" id="input-auto-mount" checked />
+              <div>
+                <strong>Tự động gắn bộ nhớ điện thoại khi kết nối</strong>
+                <p class="muted small">
+                  Tự gắn ổ đĩa ảo (FUSE trong Dolphin / WebDAV trên Windows 11) ngay khi điện thoại kết nối và tự tháo sạch khi ngắt kết nối.
+                </p>
+              </div>
+            </label>
+            <label class="toggle">
               <input type="checkbox" id="input-autostart" />
               <div>
                 <strong>Tự khởi động cùng hệ thống</strong>
@@ -205,6 +239,21 @@
               <span id="settings-msg" class="muted small"></span>
             </div>
           </form>
+        </div>
+
+        <div class="card" style="margin-top: 16px;">
+          <div class="card-header">
+            <h2>Bộ nhớ tạm ổ đĩa ảo (Tự xóa sau 3 ngày)</h2>
+            <span id="vfs-cache-badge" class="badge">0 MB</span>
+          </div>
+          <p class="muted small" style="margin-bottom: 10px;">
+            Các tệp ≤ 50 MB khi nhấp mở trong Dolphin / Explorer được lưu tạm để mở lại tức thì và tự động xóa sau 3 ngày không dùng. Video lớn & Copy/Cut đọc trực tiếp không lưu bản sao.
+          </p>
+          <p id="vfs-cache-dir" class="muted small mono" style="margin-bottom: 12px;">—</p>
+          <div class="btn-row">
+            <button id="btn-clear-vfs-cache" class="btn btn-danger">Xóa bộ nhớ tạm</button>
+            <span id="vfs-cache-msg" class="muted small"></span>
+          </div>
         </div>
 
         <div class="card" style="margin-top: 16px;">

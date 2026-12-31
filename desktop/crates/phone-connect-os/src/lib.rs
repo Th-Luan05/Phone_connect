@@ -5,6 +5,8 @@ pub mod media_sync;
 pub mod notifications;
 pub mod subscriptions;
 pub mod telemetry;
+pub mod vfs;
+pub mod vfs_cache;
 
 #[cfg(target_os = "linux")]
 pub mod linux;

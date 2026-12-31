@@ -10,7 +10,7 @@ use phone_connect_core::proto::{
     command_exec_request, envelope, media_command, mouse_event, CommandExecResponse,
     CommandListResponse, Envelope, ErrorMessage, MediaActionType, MouseButton, MouseButtonAction,
     NotificationDismiss, NotificationEvent, NotificationReplyResponse, PhoneTelemetryUpdate,
-    PresentationCommand, PresetCommand,
+    PresentationCommand, PresetCommand, StorageStatusUpdate,
 };
 use phone_connect_core::server::{ControlHandler, PeerSessionInfo};
 use tokio::sync::{broadcast, RwLock};
@@ -19,20 +19,30 @@ use tracing::{debug, warn};
 use crate::clipboard_sync::ClipboardGuard;
 use crate::notifications::NotificationDeduplicator;
 use crate::subscriptions::SubscriptionState;
+use crate::vfs::VfsClient;
 
 /// Events emitted by `DesktopControlHandler` for the Desktop UI (Tauri).
 #[derive(Debug, Clone)]
 pub enum DesktopUiEvent {
+    PhoneConnected {
+        device_id: String,
+        device_name: String,
+        peer_ip: String,
+    },
+    PhoneDisconnected {
+        device_id: Option<String>,
+    },
     PhoneTelemetry(PhoneTelemetryUpdate),
     FindPhoneStatus { ringing: bool },
     NotificationReceived(NotificationEvent),
     NotificationDismissed(NotificationDismiss),
     NotificationReplyResult(NotificationReplyResponse),
+    StorageStatusUpdated(StorageStatusUpdate),
     ClientSubscriptionUpdated,
 }
 
 /// Routes authenticated Control Channel `Envelope` payloads to the Desktop OS
-/// backends (Input, Clipboard, Media, File Transfer, Remote Command, Telemetry, Find Phone, Notifications).
+/// backends (Input, Clipboard, Media, File Transfer, Remote Command, Telemetry, Find Phone, Notifications, VFS).
 pub struct DesktopControlHandler {
     config: Arc<RwLock<AppConfig>>,
     input: Arc<dyn InputBackend>,
@@ -41,6 +51,7 @@ pub struct DesktopControlHandler {
     media: Arc<dyn MediaBackend>,
     command: Arc<dyn CommandBackend>,
     file_transfer: Arc<FileTransferManager>,
+    vfs_client: Arc<VfsClient>,
     notification_dedup: Arc<NotificationDeduplicator>,
     subscriptions: Arc<SubscriptionState>,
     ui_events_tx: broadcast::Sender<DesktopUiEvent>,
@@ -57,6 +68,29 @@ impl DesktopControlHandler {
         command: Arc<dyn CommandBackend>,
         file_transfer: Arc<FileTransferManager>,
     ) -> Self {
+        Self::with_vfs(
+            config,
+            input,
+            clipboard,
+            clipboard_guard,
+            media,
+            command,
+            file_transfer,
+            Arc::new(VfsClient::new()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_vfs(
+        config: Arc<RwLock<AppConfig>>,
+        input: Arc<dyn InputBackend>,
+        clipboard: Arc<dyn ClipboardBackend>,
+        clipboard_guard: Arc<ClipboardGuard>,
+        media: Arc<dyn MediaBackend>,
+        command: Arc<dyn CommandBackend>,
+        file_transfer: Arc<FileTransferManager>,
+        vfs_client: Arc<VfsClient>,
+    ) -> Self {
         let (ui_events_tx, _) = broadcast::channel(64);
         Self {
             config,
@@ -66,11 +100,16 @@ impl DesktopControlHandler {
             media,
             command,
             file_transfer,
+            vfs_client,
             notification_dedup: Arc::new(NotificationDeduplicator::new()),
             subscriptions: Arc::new(SubscriptionState::new()),
             ui_events_tx,
             next_id: AtomicU64::new(1000),
         }
+    }
+
+    pub fn vfs_client(&self) -> Arc<VfsClient> {
+        Arc::clone(&self.vfs_client)
     }
 
     pub fn subscriptions(&self) -> Arc<SubscriptionState> {
@@ -402,11 +441,45 @@ impl ControlHandler for DesktopControlHandler {
                 Ok(None)
             }
 
+            // ----------------------------------------------------------------
+            // 6.7 Phone Storage Virtual Filesystem (Dolphin FUSE / Win11 WebDAV)
+            // ----------------------------------------------------------------
+            envelope::Payload::StorageStatus(status) => {
+                let _ = self
+                    .ui_events_tx
+                    .send(DesktopUiEvent::StorageStatusUpdated(status));
+                Ok(None)
+            }
+            envelope::Payload::VfsResponse(resp) => {
+                self.vfs_client.complete_response(resp).await;
+                Ok(None)
+            }
+
             other => {
                 debug!(?other, "Unhandled Control Channel payload");
                 Ok(None)
             }
         }
+    }
+
+    async fn on_session_connected(&self, session: &PeerSessionInfo) {
+        let _ = self.ui_events_tx.send(DesktopUiEvent::PhoneConnected {
+            device_id: session.device_id.clone().unwrap_or_default(),
+            device_name: session
+                .device_name
+                .clone()
+                .unwrap_or_else(|| "Android".to_string()),
+            peer_ip: session.peer_addr.ip().to_string(),
+        });
+    }
+
+    async fn on_session_disconnected(&self, session: &PeerSessionInfo) {
+        self.vfs_client.cancel_all_pending().await;
+        self.subscriptions.set_from_android(false, false);
+        let _ = self.input.release_session().await;
+        let _ = self.ui_events_tx.send(DesktopUiEvent::PhoneDisconnected {
+            device_id: session.device_id.clone(),
+        });
     }
 }
 

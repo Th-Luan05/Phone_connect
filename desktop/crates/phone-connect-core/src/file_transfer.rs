@@ -645,6 +645,7 @@ mod tests {
             device_name: "Android".into(),
             cert_fingerprint_sha256: phone_id.fingerprint_sha256.clone(),
             paired_at_ms: now_ms(),
+            last_known_ip: None,
         });
         store.save(&cfg).unwrap();
 
